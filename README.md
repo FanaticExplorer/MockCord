@@ -9,7 +9,7 @@ MockCord runs your bot against an in-memory Discord. Commands, slash commands, b
 ## 📦 Installation
 
 ```bash
-pip install mock-cord
+pip install mockcord-pycord
 ```
 
 The default install includes pytest and pytest-asyncio.

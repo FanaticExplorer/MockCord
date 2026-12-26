@@ -5,7 +5,7 @@ description: Write or troubleshoot offline tests for Pycord bots using MockCord.
 
 # MockCord
 
-MockCord runs Pycord bots against a simulated Discord environment without a token or network. Install the distribution with `pip install mock-cord` and import it as `mockcord`.
+MockCord runs Pycord bots against a simulated Discord environment without a token or network. Install the distribution with `pip install mockcord-pycord` and import it as `mockcord`.
 
 Use the project's existing test style. For pytest, define a `mockcord_bot` fixture returning a fresh bot and use the `mockcord_env` fixture. For other async code, use `async with mockcord.run(bot) as env`. Create guilds, channels, and members with environment builders, then act through a member handle. Sync application commands before invoking them. Assert on responses or state, not assumptions about a real Discord server.
 

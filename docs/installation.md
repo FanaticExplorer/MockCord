@@ -16,7 +16,7 @@ description: "Install MockCord, configure pytest async tests, and use the bundle
 
 The project's CI covers Python 3.11 through 3.14 against the locked Pycord release. Do not install `discord.py` alongside Pycord in the same environment: both provide the `discord` package.
 
-The distribution name is `mock-cord`, and the import name is `mockcord`.
+The distribution name is `mockcord-pycord`, and the import name is `mockcord`.
 
 ## Create a virtual environment
 
@@ -43,7 +43,7 @@ Use Python 3.11 or newer for the environment. The active environment supplies th
 From the root of your bot project, install the package into the Python environment your tests use:
 
 ```bash
-pip install mock-cord
+pip install mockcord-pycord
 ```
 
 The default install includes pytest and pytest-asyncio, so the bundled pytest plugin works without an extra.

@@ -12,7 +12,7 @@ A useful Pycord test runs the same command, event, cache, and permission paths a
 From your bot project's Python environment, install MockCord. The default install includes pytest and pytest-asyncio:
 
 ```bash
-pip install mock-cord
+pip install mockcord-pycord
 ```
 
 If you are contributing to MockCord itself, the [installation guide](../installation.md#install-from-source) shows how to install a source checkout in editable mode instead.

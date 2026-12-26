@@ -63,7 +63,7 @@ MockCord does not log in as a user or drive a Discord client. The tests have no 
 
 ## CI
 
-Run your normal test command in CI. Install MockCord in the job with `pip install mock-cord`, then run pytest. Do not add `DISCORD_TOKEN`; if a test asks for one, the test is not using the offline path. Contributors running the source suite can use `uv sync` followed by `uv run pytest`; pytest and pytest-asyncio are default dependencies.
+Run your normal test command in CI. Install MockCord in the job with `pip install mockcord-pycord`, then run pytest. Do not add `DISCORD_TOKEN`; if a test asks for one, the test is not using the offline path. Contributors running the source suite can use `uv sync` followed by `uv run pytest`; pytest and pytest-asyncio are default dependencies.
 
 ## Boundaries
 

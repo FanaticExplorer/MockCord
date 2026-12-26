@@ -12,7 +12,7 @@ This walkthrough creates a clean bot project with a bot factory, a pytest fixtur
 From the root of your bot project, install MockCord into the Python environment your tests use. The default install includes pytest and pytest-asyncio:
 
 ```bash
-pip install mock-cord
+pip install mockcord-pycord
 ```
 
 If you are contributing to MockCord itself, the [installation guide](installation.md#install-from-source) shows how to install a source checkout instead.

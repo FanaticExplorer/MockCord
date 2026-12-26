@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "mock-cord"
+name = "mockcord-pycord"
 version = "0.1.0"
 description = "Offline Pycord bot testing with pytest. No network, token, or test server."
 readme = "README.md"

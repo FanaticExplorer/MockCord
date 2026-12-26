@@ -9,7 +9,7 @@ MockCord offers two entry styles: a pytest plugin and an explicit async context 
 
 ## The pytest plugin
 
-Installing the package with [`pip install mock-cord`](../installation.md) registers the plugin through its package entry point. It provides `mockcord_bot`, which you define, and `mockcord_env`, which tests use. pytest and pytest-asyncio are installed by default. Contributors installing from a source checkout get the same plugin through an editable install.
+Installing the package with [`pip install mockcord-pycord`](../installation.md) registers the plugin through its package entry point. It provides `mockcord_bot`, which you define, and `mockcord_env`, which tests use. pytest and pytest-asyncio are installed by default. Contributors installing from a source checkout get the same plugin through an editable install.
 
 ### `mockcord_bot`: you define this
 

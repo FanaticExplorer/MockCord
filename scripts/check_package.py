@@ -90,8 +90,8 @@ def check(path: Path, expected_version: str) -> None:
         description = "wheel files" if wheel else "sdist files"
         raise SystemExit(f"{path}: missing packaged {description}: {sorted(missing)}")
     parsed = metadata(path)
-    if parsed.get("Name") != "mock-cord":
-        raise SystemExit(f"{path}: metadata name {parsed.get('Name')!r} != 'mock-cord'")
+    if parsed.get("Name") != "mockcord-pycord":
+        raise SystemExit(f"{path}: metadata name {parsed.get('Name')!r} != 'mockcord-pycord'")
     if parsed.get("Version") != expected_version:
         raise SystemExit(f"{path}: metadata version {parsed.get('Version')!r} != {expected_version!r}")
     print(f"{path}: release files and metadata present")

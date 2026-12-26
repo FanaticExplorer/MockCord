@@ -11,7 +11,7 @@ MockCord is an offline testing framework for [Pycord](https://github.com/Pycord-
 
 ## How do I install it?
 
-Install MockCord into your bot project's Python environment with `pip install mock-cord`. The distribution name is `mock-cord`, and the import name is `mockcord`. pytest and pytest-asyncio are default dependencies. See the [installation guide](installation.md); it also covers the source checkout install for contributors.
+Install MockCord into your bot project's Python environment with `pip install mockcord-pycord`. The distribution name is `mockcord-pycord`, and the import name is `mockcord`. pytest and pytest-asyncio are default dependencies. See the [installation guide](installation.md); it also covers the source checkout install for contributors.
 
 ## Does it connect to Discord? Is it against the Terms of Service?
 

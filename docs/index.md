@@ -23,7 +23,7 @@ Tests can drive prefix commands, slash commands, context menus, autocomplete, bu
 
 ### 1. Run your first test
 
-Install MockCord into the environment your bot project uses with `pip install mock-cord`. The default install includes pytest and pytest-asyncio. Then define a bot factory and run a test with the bundled `mockcord_env` fixture.
+Install MockCord into the environment your bot project uses with `pip install mockcord-pycord`. The default install includes pytest and pytest-asyncio. Then define a bot factory and run a test with the bundled `mockcord_env` fixture.
 
 For a whole project to read or copy, use the [complete notes-bot example](guides/example-scenarios.md): one bot factory, its pytest fixture and configuration, six focused tests, and a standalone script.
 

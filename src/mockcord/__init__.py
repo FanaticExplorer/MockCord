@@ -50,7 +50,7 @@ from .results import InteractionResult, ResponseMessage  # noqa: E402
 from .types import HttpLogEntry  # noqa: E402
 
 try:
-    __version__ = version("mock-cord")
+    __version__ = version("mockcord-pycord")
 except PackageNotFoundError:  # running from a source checkout without dist metadata
     __version__ = "0.0.0+unknown"
 __all__ = (

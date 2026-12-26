@@ -30,10 +30,10 @@ Use MockCord when an AI coding agent creates or changes a Pycord bot. It gives t
 
 ## Installation
 
-MockCord is distributed as `mock-cord`; the import name is `mockcord`. Install it into your bot project's Python environment; pytest and pytest-asyncio are default dependencies:
+MockCord is distributed as `mockcord-pycord`; the import name is `mockcord`. Install it into your bot project's Python environment; pytest and pytest-asyncio are default dependencies:
 
 ```bash
-pip install mock-cord
+pip install mockcord-pycord
 ```
 
 Contributors working from a MockCord source checkout can use `pip install -e .` from the checkout root or `uv sync` instead. Set `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "function"` in the test project's pytest configuration.

@@ -848,7 +848,7 @@ wheels = [
 ]
 
 [[package]]
-name = "mock-cord"
+name = "mockcord-pycord"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

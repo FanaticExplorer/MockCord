@@ -17,7 +17,7 @@ If you do not already have a Python environment, follow [Create a virtual enviro
 From the folder containing the copied files, install MockCord and run the project:
 
 ```bash
-pip install mock-cord
+pip install mockcord-pycord
 python -m pytest
 python run_scenarios.py
 ```

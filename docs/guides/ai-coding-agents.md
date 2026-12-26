@@ -43,7 +43,7 @@ Put this block in `AGENTS.md`, `CLAUDE.md`, or another instruction file your too
 
 ## Bootstrap an agent-ready test environment
 
-Install MockCord into the bot project's Python environment with `pip install mock-cord`. pytest and pytest-asyncio are default dependencies.
+Install MockCord into the bot project's Python environment with `pip install mockcord-pycord`. pytest and pytest-asyncio are default dependencies.
 
 If you are contributing to MockCord itself, the [installation guide](../installation.md#install-from-source) covers installing a source checkout.
 
