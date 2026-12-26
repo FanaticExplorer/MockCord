@@ -493,6 +493,8 @@ def message_payload(
                 payload["referenced_message"] = message_payload(backend, referenced)
     if message.interaction_metadata is not None:
         payload["interaction_metadata"] = dict(message.interaction_metadata)
+    if message.interaction is not None:
+        payload["interaction"] = deepcopy(message.interaction)
     if message.webhook_id is not None:
         payload["webhook_id"] = str(message.webhook_id)
     if message.poll is not None:

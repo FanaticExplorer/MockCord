@@ -103,6 +103,7 @@ class BackendBase:
         #: ("HTTP", "METHOD /path", body) and ("GATEWAY", event, payload).
         self.transcript: list[tuple[str, str, Any]] = []
         self.faults: list[dict[str, Any]] = []
+        self.cdn_faults: list[dict[str, Any]] = []
         # JSON-friendly diagnostic records, independent of authorization decisions.
         self.permission_checks: list[dict[str, Any]] = []
         self.degradations: list[dict[str, Any]] = []

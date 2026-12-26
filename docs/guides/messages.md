@@ -41,6 +41,40 @@ Permissions are enforced. Sending checks `send_messages`, or `send_messages_in_t
 
 Flags Discord treats as immutable after creation are preserved by edits: an ephemeral message stays ephemeral, and `IS_COMPONENTS_V2` can be turned on but not off. `SUPPRESS_EMBEDS` may still be toggled.
 
+## External bot and webhook messages
+
+Use a fixture webhook or an external bot member to exercise message listeners.
+Both methods deliver a normal gateway message and return a Pycord message.
+
+```python
+hook = guild.create_webhook(channel, "DISBOARD")
+message = await hook.send(
+    embed=discord.Embed(description="Bump done!"),
+    interaction_user=alice,
+    interaction_name="bump",
+)
+
+other_bot = env.create_user("External Bot", bot=True)
+member = guild.add_member(other_bot)
+await other_bot.send_as_bot(channel, "A response", interaction_user=alice)
+```
+
+The optional `interaction_user` accepts a same-environment user handle or member
+actor and creates application-command `interaction_metadata`. By default no
+legacy `Message.interaction` is present. Pass `interaction_name` with the user
+to also populate the separate deprecated legacy interaction field. Pycord
+exposes the command name only on that legacy field.
+
+These are synthetic fixture options for testing consumers of interaction events.
+Discord's incoming webhook API does not accept these fields. A webhook fixture
+has a webhook ID and author ID matching the webhook, while an external bot
+member has no webhook ID. Neither method invokes a real application command.
+
+`send_as_bot` seeds a message directly and bypasses the external bot's send
+permissions and thread-state checks. For permission-checked actions, use
+`member.send(channel, ...)` instead. That action does not
+add synthetic interaction metadata.
+
 ## Converters and checks
 
 Converters resolve against the bot's populated cache:

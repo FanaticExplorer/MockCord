@@ -1212,6 +1212,30 @@ class Env:
             }
         )
 
+    def inject_cdn_error(
+        self,
+        url: str,
+        *,
+        status: int = 500,
+        code: int = 0,
+        message: str = "Internal Server Error (injected by test)",
+        times: int | None = 1,
+    ) -> None:
+        """Fail matching CDN reads. ``url`` is a case-sensitive fnmatch pattern.
+
+        ``times=None`` keeps the fault active for the rest of the environment.
+        CDN reads and REST requests have independent fault queues.
+        """
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("url must be a non-empty string pattern")
+        if isinstance(status, bool) or not isinstance(status, int) or not 400 <= status <= 599:
+            raise ValueError("status must be an integer from 400 to 599")
+        if times is not None and (isinstance(times, bool) or not isinstance(times, int) or times < 1):
+            raise ValueError("times must be a positive integer or None")
+        self.backend.cdn_faults.append(
+            {"url": url, "status": status, "code": code, "message": message, "times": times}
+        )
+
 
 def _guard_env_sync(method: Any) -> Any:
     @wraps(method)
@@ -1232,6 +1256,7 @@ Env.create_sticker_pack = _guard_env_sync(Env.create_sticker_pack)  # type: igno
 Env.create_default_sound = _guard_env_sync(Env.create_default_sound)  # type: ignore[method-assign]
 Env.seed_entitlement = _guard_env_sync(Env.seed_entitlement)  # type: ignore[method-assign]
 Env.inject_error = _guard_env_sync(Env.inject_error)  # type: ignore[method-assign]
+Env.inject_cdn_error = _guard_env_sync(Env.inject_cdn_error)  # type: ignore[method-assign]
 
 
 def _summarize(payload: Any, limit: int = 140) -> str:

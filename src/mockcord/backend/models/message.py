@@ -107,6 +107,8 @@ class Message:
     ping_user_ids: list[int] = field(default_factory=list)
     ping_role_ids: list[int] = field(default_factory=list)
     system_metadata: SystemMessageMetadata | None = None
+    #: Deprecated Discord message interaction, separate from modern metadata.
+    interaction: dict[str, Any] | None = None
 
     @property
     def is_ephemeral(self) -> bool:

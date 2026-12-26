@@ -277,6 +277,26 @@ mockcord_env.inject_error("PUT", "/guilds/*/bans/*", status=403, code=50013, tim
 
 The failing request arrives at Pycord as a genuine `discord.Forbidden` or `discord.HTTPException` carrying the requested status and code, causing the bot's own error handling to run.
 
+### Injecting CDN failures
+
+Attachment downloads use Pycord's CDN transport, separate from REST calls. Use
+`env.inject_cdn_error` to fail matching CDN reads, including `Attachment.read()`
+and `Attachment.to_file()`.
+
+```python
+mockcord_env.inject_cdn_error("*/report.txt", status=404, times=1)
+with pytest.raises(discord.NotFound):
+    await attachment.to_file()
+```
+
+The first matching fault wins. A nonempty string pattern is matched against the
+complete URL using case-sensitive `fnmatch` rules. `status` must be an integer
+from 400 through 599. `code` and `message` have the same defaults as
+`inject_error`. `times` must be a positive integer or `None` for a persistent
+fault. Remaining faults and counts survive `restart_bot()` for the lifetime of
+the environment. CDN reads do not consume REST faults or appear in
+`env.http_requests`. No network requests are made.
+
 **Complete runnable test.** The [notes-bot project's injected API failure test](example-scenarios.md#test-injected-api-failure-is-captured-and-visible-in-diagnostics) injects a `500` for the announcement `POST`, asserts the captured `discord.HTTPException` and its status, and checks that the same request and content appear in `env.http_requests` and the transcript.
 
 ## Settlement timeouts and recovery

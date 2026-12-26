@@ -37,7 +37,7 @@ The supported surface consists of the names in `mockcord.__all__` together with 
 - result views `ResponseMessage` and `InteractionResult`;
 - request records and error inspection through `HttpLogEntry`, `Env.http_requests`, `Env.transcript()`, `Env.errors`, and the error helpers;
 - permission and fidelity tools: `explain_permissions`, `permission_checks`, `observed_permissions`, `degradations`, and `assert_no_degradations`;
-- failure injection and scheduling calls `inject_error`, `external_wait`, `settle`, and `advance_time`;
+- failure injection and scheduling calls `inject_error`, `inject_cdn_error`, `external_wait`, `settle`, and `advance_time`;
 - the assertions `assert_responded`, `assert_sent`, `assert_message`, `assert_error`, and `assert_no_errors`;
 - errors and parity signals `BackendError`, `SetupError`, `OptionError`, `RouteNotImplemented`, and `UnsupportedField`;
 - the plugin's `mockcord_env` fixture, `mockcord_bot` contract, `mockcord` marker, and the `--mockcord-observed-permissions` and `--mockcord-sweep` switches.

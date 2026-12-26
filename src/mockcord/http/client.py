@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import fnmatch
 from typing import Any
 
 import discord
@@ -75,6 +76,14 @@ class FakeHTTPClient(HTTPClient):
         raise RuntimeError("mockcord never opens a real gateway connection")
 
     async def get_from_cdn(self, url: str) -> bytes:
+        for fault in self.backend.cdn_faults:
+            if not fnmatch.fnmatchcase(url, fault["url"]):
+                continue
+            if fault["times"] is not None:
+                fault["times"] -= 1
+                if fault["times"] == 0:
+                    self.backend.cdn_faults.remove(fault)
+            _raise_for(BackendError(fault["status"], fault["code"], fault["message"]))
         blob = self.backend.cdn.get(url)
         if blob is None:
             _raise_for(BackendError(404, 0, "asset not found"))

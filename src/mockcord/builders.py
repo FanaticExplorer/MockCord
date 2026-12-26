@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import discord
 
 from ._sdk_internals import resource_belongs_to_states
+from .backend import serializers
 from .backend.errors import SetupError
 from .backend.models import (
     AuditLogEntry,
@@ -35,7 +36,7 @@ from .backend.models import (
     VoiceState,
     Webhook,
 )
-from .enums import ChannelType, MessageType, OverwriteType
+from .enums import ChannelType, InteractionType, MessageType, OverwriteType
 from .results import ResponseMessage, to_discord_message
 
 if TYPE_CHECKING:
@@ -98,6 +99,40 @@ class UserHandle:
         message = self._env.backend.create_message(channel.id, self.id, content, **kwargs)
         await self._env._settle_internal(dispatch="USER.send_dm")
         return to_discord_message(self._env, message)
+
+    async def send_as_bot(
+        self,
+        channel: ChannelHandle,
+        content: str = "",
+        *,
+        embed: discord.Embed | None = None,
+        embeds: Sequence[discord.Embed] = (),
+        attachments: Sequence[tuple[str, bytes]] = (),
+        interaction_user: UserHandle | MemberActor | None = None,
+        interaction_name: str | None = None,
+    ) -> discord.Message:
+        """Seed a message from an external bot member, optionally as an interaction response.
+
+        This fixture bypasses the bot member's send permissions and thread-state
+        checks. Use the member actor's send method for permission-checked actions.
+        """
+        if not isinstance(channel, ChannelHandle):
+            raise SetupError("channel must be a ChannelHandle")
+        _require_handle(self._env, channel)
+        if not self.bot or channel.guild is None or self.id not in channel.guild.member_ids():
+            raise SetupError("The author must be a bot member of the channel's guild")
+        return await _send_external_message(
+            self._env,
+            channel.id,
+            self.id,
+            content,
+            embed=embed,
+            embeds=embeds,
+            attachments=attachments,
+            interaction_user=interaction_user,
+            interaction_name=interaction_name,
+            dispatch="BOT.send_as_bot",
+        )
 
     def available_commands(self) -> tuple[str, ...]:
         """List accepted slash invocations once; guild-shadowed names are DM-global only."""
@@ -230,6 +265,8 @@ class WebhookHandle:
         embed: discord.Embed | None = None,
         embeds: Sequence[discord.Embed] = (),
         attachments: Sequence[tuple[str, bytes]] = (),
+        interaction_user: UserHandle | MemberActor | None = None,
+        interaction_name: str | None = None,
     ) -> discord.Message:
         """Post a message as this webhook, optionally overriding the display name.
 
@@ -237,30 +274,86 @@ class WebhookHandle:
         override (the message shows under that name, not the webhook's own).
         Pass ``embed`` or ``embeds`` (real ``discord.Embed`` objects) to post an
         embed — the common "service posts an embed" case.
+
+        `interaction_user` and `interaction_name` are synthetic fixture
+        fields for testing interaction consumers. They are not webhook API fields.
         """
-        if embed is not None and embeds:
-            raise SetupError("Pass either embed= or embeds=, not both")
-        chosen = [embed] if embed is not None else embeds
-        embed_dicts: list[dict[str, Any]] = [dict(e.to_dict()) for e in chosen]
-        backend = self._env.backend
-        uploads = backend.stage_attachments(self.channel_id, attachments)
-        message = backend.prepare_message(
+        return await _send_external_message(
+            self._env,
             self.channel_id,
             self._webhook.webhook_user_id,
             content,
-            embeds=embed_dicts,
-            attachments=[attachment for attachment, _ in uploads],
+            embed=embed,
+            embeds=embeds,
+            attachments=attachments,
             webhook_id=self._webhook.id,
             author_name=username,
             author_avatar=avatar_url,
+            interaction_user=interaction_user,
+            interaction_name=interaction_name,
+            dispatch="WEBHOOK.send",
         )
-        backend.cdn.install_attachments(uploads)
-        message = backend.commit_message(message)
-        await self._env._settle_internal(dispatch="WEBHOOK.send")
-        return to_discord_message(self._env, message)
 
     def __repr__(self) -> str:
         return f"<WebhookHandle id={self.id} name={self.name!r}>"
+
+
+async def _send_external_message(
+    env: Env,
+    channel_id: int,
+    author_id: int,
+    content: str,
+    *,
+    embed: discord.Embed | None,
+    embeds: Sequence[discord.Embed],
+    attachments: Sequence[tuple[str, bytes]],
+    interaction_user: UserHandle | MemberActor | None,
+    interaction_name: str | None,
+    dispatch: str,
+    webhook_id: int | None = None,
+    author_name: str | None = None,
+    author_avatar: str | None = None,
+) -> discord.Message:
+    from .actors import MemberActor
+
+    if embed is not None and embeds:
+        raise SetupError("Pass either embed= or embeds=, not both")
+    if interaction_name is not None and (
+        not isinstance(interaction_name, str) or not interaction_name.strip() or interaction_user is None
+    ):
+        raise SetupError("interaction_name requires an interaction_user and a nonempty name")
+    user = None
+    if interaction_user is not None:
+        if not isinstance(interaction_user, (UserHandle, MemberActor)):
+            raise SetupError("interaction_user must be a UserHandle or MemberActor")
+        _require_handle(env, interaction_user)
+        user = serializers.user_payload(env.backend.users[interaction_user.id])
+    chosen = [embed] if embed is not None else embeds
+    uploads = env.backend.stage_attachments(channel_id, attachments)
+    message = env.backend.prepare_message(
+        channel_id,
+        author_id,
+        content,
+        embeds=[dict(e.to_dict()) for e in chosen],
+        attachments=[attachment for attachment, _ in uploads],
+        webhook_id=webhook_id,
+        author_name=author_name,
+        author_avatar=author_avatar,
+        message_type=MessageType.CHAT_INPUT_COMMAND if user is not None else None,
+    )
+    if user is not None:
+        identity = {
+            "id": str(env.backend.snowflake()),
+            "type": int(InteractionType.APPLICATION_COMMAND),
+            "user": user,
+        }
+        message.interaction_metadata = {**identity, "authorizing_integration_owners": {}}
+        if interaction_name is not None:
+            message.interaction = {**identity, "name": interaction_name}
+    env.backend.cdn.install_attachments(uploads)
+    message = env.backend.commit_message(message)
+    await env._settle_internal(dispatch=dispatch)
+    return to_discord_message(env, message)
 
 
 class RoleHandle:
@@ -1009,6 +1102,7 @@ def _guard_builder_operation(method: Any) -> Any:
 
 for _operation_name in (
     "send_dm",
+    "send_as_bot",
     "edit",
     "delete",
     "set_reaction",
