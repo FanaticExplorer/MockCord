@@ -1,0 +1,598 @@
+"""Feeds raw gateway payloads into Pycord's real event parsers.
+
+This mirrors what ``DiscordWebSocket.received_message`` does after the
+transport layer (decompression, sequence tracking): look up the parser for the
+event type on the connection state and call it. Everything downstream —
+parsing, caching, dispatching to user handlers — is real Pycord code.
+
+Like the real gateway, delivery is gated on the bot's declared intents
+(:mod:`mockcord.intents`): events the bot did not subscribe to are dropped
+(and recorded in the transcript), message content is censored without the
+``message_content`` intent, and GUILD_CREATE carries only the members the
+real gateway would inline — the rest arrives via member chunking, served by
+:class:`FakeWebSocket`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import deque
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any
+
+import discord
+
+from . import _sdk_internals
+from . import intents as _intents
+from ._payload import detach
+from .backend import serializers
+from .backend.access import channel_viewable
+
+if TYPE_CHECKING:
+    from .backend import Backend
+
+_log = logging.getLogger(__name__)
+
+#: Chunk size of GUILD_MEMBERS_CHUNK on the real gateway.
+_CHUNK_SIZE = 1000
+
+
+class FakeGateway:
+    def __init__(self, backend: Backend, connection_state: Any) -> None:
+        self._backend = backend
+        self._state = connection_state
+        self._intents_cache: discord.Intents | None = None
+        self._visible_channels: dict[int, set[int]] = {}
+        self._visible_threads: dict[int, set[int]] = {}
+        self._visible_voice: dict[int, dict[int, dict[str, Any]]] = {}
+        self._pending: deque[tuple[Callable[[dict[str, Any]], None], dict[str, Any]]] = deque()
+
+    @property
+    def intents(self) -> discord.Intents:
+        # Intents are fixed at client construction; cache the copy the
+        # ConnectionState property hands out.
+        cached = self._intents_cache
+        if cached is None:
+            cached = self._intents_cache = self._state.intents
+        return cached
+
+    def feed(self, event: str, payload: Mapping[str, Any]) -> None:
+        self._feed(event, payload)
+        if event == "READY":
+            self._visible_voice.clear()
+        guild_id = payload.get("id") if event == "GUILD_UPDATE" else payload.get("guild_id")
+        if event == "GUILD_DELETE":
+            guild_id = int(payload["id"])
+            self._visible_channels.pop(guild_id, None)
+            self._visible_threads.pop(guild_id, None)
+            self._visible_voice.pop(guild_id, None)
+            return
+        if guild_id is None:
+            return
+        bot_id = self._backend.bot_user.id
+        permission_event = event in {
+            "CHANNEL_CREATE",
+            "CHANNEL_UPDATE",
+            "CHANNEL_DELETE",
+            "GUILD_ROLE_CREATE",
+            "GUILD_ROLE_UPDATE",
+            "GUILD_ROLE_DELETE",
+            "THREAD_CREATE",
+            "THREAD_UPDATE",
+            "THREAD_DELETE",
+            "THREAD_MEMBERS_UPDATE",
+            "GUILD_UPDATE",
+        }
+        if event in {"GUILD_MEMBER_UPDATE", "GUILD_MEMBER_ADD", "GUILD_MEMBER_REMOVE"}:
+            permission_event = int(payload["user"]["id"]) == bot_id
+        if event == "VOICE_STATE_UPDATE":
+            permission_event = int(payload["user_id"]) == bot_id
+        if permission_event:
+            self._refresh_visibility(int(guild_id), event, payload)
+
+    def _flush_pending(self) -> None:
+        while self._pending:
+            parser, payload = self._pending.popleft()
+            parser(payload)
+
+    def _feed(self, event: str, payload: Mapping[str, Any]) -> None:
+        gate = _intents.required_intent(event, payload)
+        sdk_gate = (
+            "scheduled_events"
+            if gate == "guild_scheduled_events" and not hasattr(self.intents, gate)
+            else gate
+        )
+        if sdk_gate is not None and not getattr(self.intents, sdk_gate):
+            # Real Discord never sends events outside the declared intents.
+            # Record the drop so a confused test can explain itself.
+            self._backend.transcript.append(("DROPPED", event, f"requires the {gate} intent"))
+            _log.debug("Dropping %s: bot lacks the %s intent", event, gate)
+            return
+        try:
+            parser = self._state.parsers[event]
+        except KeyError:
+            _log.debug("Ignoring unknown gateway event %s", event)
+            return
+        # Deep copy: Pycord may mutate the payload, the original is
+        # backend state shared with other subscribers — and the intent
+        # shaping below must not leak back into the backend either.
+        mutable: dict[str, Any] = detach(dict(payload))
+        if not self._project(event, mutable):
+            self._backend.transcript.append(("DROPPED", event, "channel not visible to bot"))
+            return
+        bot_id = self._backend.bot_user.id
+        if not self.intents.message_content:
+            censored = False
+            if event in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
+                censored = _intents.censor_message(mutable, bot_id, backend=self._backend)
+            elif event == "INTERACTION_CREATE":
+                data = mutable.get("data") or {}
+                if mutable.get("type") in (3, 5) and isinstance(mutable.get("message"), dict):
+                    censored = _intents.censor_message(
+                        mutable["message"], bot_id, backend=self._backend, exempt_root=True
+                    )
+                messages = (data.get("resolved") or {}).get("messages") or {}
+                for message_id, message in messages.items():
+                    selected = (
+                        mutable.get("type") == 2
+                        and data.get("type") == 3
+                        and str(data.get("target_id")) == str(message_id)
+                    )
+                    censored |= _intents.censor_message(
+                        message, bot_id, backend=self._backend, exempt_root=selected
+                    )
+            if censored:
+                self._backend.transcript.append(
+                    ("CENSORED", event, "content hidden: requires the message_content intent")
+                )
+        if event == "GUILD_CREATE":
+            _intents.prune_guild_create(mutable, self.intents, bot_id)
+            self._visible_voice[int(mutable["id"])] = {
+                int(voice["user_id"]): detach({**voice, "guild_id": mutable["id"]})
+                for voice in mutable.get("voice_states", [])
+                if voice.get("channel_id") is not None
+            }
+        elif event == "GUILD_UPDATE" and not self.intents.presences:
+            mutable["presences"] = []
+        elif event == "VOICE_STATE_UPDATE":
+            occupants = self._visible_voice.setdefault(int(mutable["guild_id"]), {})
+            user_id = int(mutable["user_id"])
+            if mutable.get("channel_id") is None:
+                occupants.pop(user_id, None)
+            else:
+                occupants[user_id] = detach(mutable)
+        # Snapshot authorization, projection and intent shaping at emission time.
+        # Guild.create_* installs its REST result in the SDK cache, so only parser
+        # delivery waits until afterward. Keep subsequent parser calls FIFO.
+        if self._pending or (event == "CHANNEL_CREATE" and self._backend._http_dispatch_depth):
+            if not self._pending:
+                asyncio.get_running_loop().call_soon(self._flush_pending)
+            self._pending.append((parser, mutable))
+        else:
+            parser(mutable)
+
+    def _visible(self, channel_id: int) -> bool:
+        return channel_viewable(self._backend, channel_id, self._backend.bot_user.id)
+
+    def _obfuscate(self, payload: dict[str, Any], guild_id: int) -> None:
+        # Live captures retain structural, slowmode and voice-limit metadata.
+        # Other sensitive fields are neutralized; unspecified reductions remain
+        # simulator policy rather than a claim of complete wire parity.
+        kept = {
+            "id",
+            "type",
+            "position",
+            "parent_id",
+            "guild_id",
+            "rate_limit_per_user",
+            "bitrate",
+            "user_limit",
+        }
+        for key, value in payload.items():
+            if key not in kept:
+                payload[key] = (
+                    []
+                    if isinstance(value, list)
+                    else False
+                    if isinstance(value, bool)
+                    else 0
+                    if isinstance(value, int)
+                    else None
+                )
+        payload["name"] = "___hidden___"
+        payload["flags"] = 1 << 17
+        payload["permission_overwrites"] = [
+            {"id": str(guild_id), "type": 0, "allow": "0", "deny": str(discord.Permissions.view_channel.flag)}
+        ]
+
+    def _project(self, event: str, payload: dict[str, Any]) -> bool:
+        # Interactions use a separate, unobfuscated Discord path.
+        if event == "INTERACTION_CREATE":
+            return True
+        if event in {"GUILD_CREATE", "GUILD_UPDATE"}:
+            guild_id = int(payload["id"])
+            channels = payload.get("channels", [])
+            visible = {int(c["id"]) for c in channels if self._visible(int(c["id"]))}
+            if event == "GUILD_CREATE":
+                self._visible_channels[guild_id] = visible
+            for channel in channels:
+                if int(channel["id"]) not in visible:
+                    self._obfuscate(channel, guild_id)
+            payload["threads"] = [
+                t
+                for t in payload.get("threads", [])
+                if self._visible(int(t["id"])) and not t.get("thread_metadata", {}).get("archived", False)
+            ]
+            if event == "GUILD_CREATE":
+                self._visible_threads[guild_id] = {int(t["id"]) for t in payload["threads"]}
+            payload["voice_states"] = [
+                v
+                for v in payload.get("voice_states", [])
+                if v.get("channel_id") is None or self._visible(int(v["channel_id"]))
+            ]
+            return True
+        guild_id = payload.get("guild_id")
+        if guild_id is None:
+            return True
+        if event == "VOICE_STATE_UPDATE":
+            channel_id = payload.get("channel_id")
+            if channel_id is not None and self._visible(int(channel_id)):
+                return True
+            previous = self._visible_voice.get(int(guild_id), {}).get(int(payload["user_id"]))
+            if previous is None:
+                return False
+            # Only previously authorized data may accompany a departure. Never
+            # copy the hidden destination's session, flags or member snapshot.
+            payload.clear()
+            payload.update(detach(previous))
+            payload["channel_id"] = None
+            return True
+        if event in {"CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"}:
+            channel_id = int(payload["id"])
+            visible = (
+                channel_id in self._visible_channels.get(int(guild_id), set())
+                if event == "CHANNEL_DELETE"
+                else self._visible(channel_id)
+            )
+            if not visible:
+                self._obfuscate(payload, int(guild_id))
+            return True
+        if event == "THREAD_LIST_SYNC":
+            payload["threads"] = [t for t in payload.get("threads", []) if self._visible(int(t["id"]))]
+            ids = {t["id"] for t in payload["threads"]}
+            payload["members"] = [m for m in payload.get("members", []) if m["id"] in ids]
+            return True
+        if event.startswith("THREAD_"):
+            channel_id = int(payload["id"])
+            if event == "THREAD_DELETE":
+                return channel_id in self._visible_threads.get(int(guild_id), set())
+            return self._visible(channel_id)
+        if event == "VOICE_CHANNEL_STATUS_UPDATE":
+            return self._visible(int(payload["id"]))
+        channel_id = payload.get("channel_id")
+        return channel_id is None or self._visible(int(channel_id))
+
+    def _refresh_visibility(self, guild_id: int, event: str, payload: Mapping[str, Any]) -> None:
+        guild = self._backend.guilds.get(guild_id)
+        if guild is None:
+            return
+        previous = self._visible_channels.get(guild_id, set())
+        visible = {cid for cid in guild.channel_ids if self._visible(cid)}
+        self._visible_channels[guild_id] = visible
+        original = int(payload["id"]) if event.startswith("CHANNEL_") else None
+        for channel_id in sorted(previous ^ visible):
+            if channel_id != original and channel_id in self._backend.channels:
+                self._feed(
+                    "CHANNEL_UPDATE",
+                    serializers.channel_payload(self._backend, self._backend.channels[channel_id]),
+                )
+        threads = [
+            thread
+            for tid in guild.thread_ids
+            if (thread := self._backend.channels.get(tid)) is not None
+            and self._visible(tid)
+            and (metadata := thread.thread_metadata) is not None
+            and not metadata.archived
+        ]
+        thread_ids = {t.id for t in threads}
+        previous_threads = self._visible_threads.get(guild_id, set())
+        self._visible_threads[guild_id] = thread_ids
+        # A sync also evicts cached threads after revocation. The documented
+        # reveal sync is certain; using the same envelope for revocation is a
+        # cache-safety inference pending a live reference capture.
+        if previous_threads != thread_ids:
+            data = serializers.thread_list_payload(self._backend, threads)
+            data["guild_id"] = str(guild_id)
+            self._feed("THREAD_LIST_SYNC", data)
+        occupants = self._visible_voice.get(guild_id, {})
+        for snapshot in list(occupants.values()):
+            if not self._visible(int(snapshot["channel_id"])):
+                self._feed("VOICE_STATE_UPDATE", snapshot)
+        for user_id, state in guild.voice_states.items():
+            if state.channel_id is not None and self._visible(state.channel_id) and user_id not in occupants:
+                self._feed("VOICE_STATE_UPDATE", serializers.voice_state_payload(self._backend, state))
+
+    def deliver(self, event: str, payload: Mapping[str, Any]) -> None:
+        """Deliver a connection-targeted event (e.g. a chunk response) ungated.
+
+        Unlike :meth:`Backend.emit`, this reaches only this client — matching
+        the real gateway, where REQUEST_GUILD_MEMBERS responses go to the
+        requesting shard alone — but is still recorded in the transcript.
+        """
+        self._backend.transcript.append(("GATEWAY", event, payload))
+        parser = self._state.parsers.get(event)
+        if parser is not None:
+            parser(detach(dict(payload)))
+
+
+class FakeWebSocket:
+    """The upstream half of the gateway: commands the bot sends to Discord.
+
+    Installed as ``client.ws`` so Pycord's chunking machinery
+    (``Guild.chunk()``, ``Guild.query_members()``, startup chunking with the
+    ``members`` intent) works against the backend instead of hanging.
+    """
+
+    def __init__(self, backend: Backend, gateway: FakeGateway, *, shard_id: int = 0) -> None:
+        self._backend = backend
+        self._gateway = gateway
+        self.shard_id = shard_id
+        self.open = True
+        self._chunk_task: asyncio.Task[None] | None = None
+
+    @property
+    def latency(self) -> float:
+        return 0.0
+
+    def is_ratelimited(self) -> bool:
+        return False
+
+    async def close(self, code: int = 1000) -> None:
+        self.open = False
+        self._gateway._visible_voice.clear()
+
+    async def change_presence(self, *, activity: Any = None, status: Any = None, since: float = 0.0) -> None:
+        # Presence is cosmetic for an offline bot under test; accept and drop.
+        return
+
+    async def request_soundboard_sounds(self, guild_ids: Any) -> None:
+        """Answer REQUEST_SOUNDBOARD_SOUNDS with one SOUNDBOARD_SOUNDS per guild."""
+        for raw_guild_id in guild_ids:
+            guild_id = int(raw_guild_id)
+            guild = self._backend.guilds.get(guild_id)
+            if guild is None:
+                continue
+            payload = {
+                "guild_id": str(guild_id),
+                "soundboard_sounds": [
+                    serializers.soundboard_sound_payload(self._backend, sound, include_user=True)
+                    for sound in guild.sounds.values()
+                ],
+            }
+            self._gateway.deliver("SOUNDBOARD_SOUNDS", payload)
+
+    async def request_chunks(
+        self,
+        guild_id: int,
+        query: str | None = None,
+        *,
+        limit: int,
+        user_ids: list[int] | None = None,
+        presences: bool = False,
+        nonce: str | None = None,
+    ) -> None:
+        """Answer REQUEST_GUILD_MEMBERS with GUILD_MEMBERS_CHUNK events.
+
+        Implements the documented matching rules: ``user_ids`` lookup (with
+        ``not_found`` for unknown ids), case-insensitive username/nick prefix
+        ``query``, ``limit`` (0 = no limit), 1000 members per chunk, and
+        ``presences`` when requested. The nonce is echoed so Pycord can
+        resolve the matching ChunkRequest future.
+        """
+        guild = self._backend.guilds.get(guild_id)
+        if guild is None:
+            # The guild was removed before its chunk could be served (created and
+            # then immediately left/deleted, racing Pycord's startup chunk).
+            # Real Discord just never answers; deliver nothing, but still wake the
+            # parked request below so the bot's chunk wrapper doesn't hang.
+            self._chunk_task = asyncio.ensure_future(self._deliver_chunks([], guild_id, nonce))
+            return
+        members = list(guild.members.values())
+        not_found: list[str] = []
+        if user_ids:
+            wanted = {int(uid) for uid in user_ids}
+            members = [m for m in members if m.user_id in wanted]
+            not_found = [str(uid) for uid in sorted(wanted - {m.user_id for m in members})]
+        elif query:
+            prefix = query.lower()
+            members = [
+                m
+                for m in members
+                if self._backend.users[m.user_id].name.lower().startswith(prefix)
+                or (m.nick or "").lower().startswith(prefix)
+            ]
+        if limit:
+            members = members[:limit]
+        chunks = [members[i : i + _CHUNK_SIZE] for i in range(0, len(members), _CHUNK_SIZE)] or [[]]
+        payloads: list[dict[str, Any]] = []
+        for index, chunk in enumerate(chunks):
+            payload: dict[str, Any] = {
+                "guild_id": str(guild_id),
+                "members": [serializers.member_payload(self._backend, guild, m) for m in chunk],
+                "chunk_index": index,
+                "chunk_count": len(chunks),
+            }
+            if presences and self._gateway.intents.presences:
+                payload["presences"] = self._presences_for(guild, chunk)
+            if index == 0 and not_found:
+                payload["not_found"] = not_found
+            if nonce:
+                payload["nonce"] = nonce
+            payloads.append(payload)
+        # Deliver asynchronously, like a real gateway round-trip. Pycord
+        # registers its ChunkRequest waiter only *after* request_chunks returns
+        # — and under asyncio.wait_for (used by query_members/chunk_guild) that
+        # registration is itself deferred to a freshly scheduled task. A plain
+        # call_soon can therefore fire *before* the waiter exists, resolving
+        # into thin air and hanging the caller (observed on Python 3.11, whose
+        # wait_for schedules the inner task one tick later than 3.12+). Yielding
+        # one loop iteration before delivering guarantees the waiter is in place
+        # regardless of interpreter version.
+        self._chunk_task = asyncio.ensure_future(self._deliver_chunks(payloads, guild_id, nonce))
+
+    async def _deliver_chunks(self, payloads: list[dict[str, Any]], guild_id: int, nonce: str | None) -> None:
+        # Let the caller's ChunkRequest waiter register before we answer.
+        await asyncio.sleep(0)
+        # The payloads were snapshotted when the request was answered; the
+        # deferred delivery may run a tick later than a member's departure
+        # (whether before or after is interpreter-dependent — see request_chunks).
+        # Reconcile against live membership so a since-departed member isn't
+        # resurrected in the bot's cache by a stale chunk, the way a startup
+        # chunk would re-add a member the test removed before settle ran.
+        guild = self._backend.guilds.get(guild_id)
+        if guild is not None:
+            self._drop_departed_members(payloads, guild.members.keys())
+            for payload in payloads:
+                if "presences" in payload:
+                    user_ids = [int(member["user"]["id"]) for member in payload["members"]]
+                    payload["presences"] = self._presences_for(
+                        guild, [guild.members[user_id] for user_id in user_ids]
+                    )
+        for payload in payloads:
+            self._gateway.deliver("GUILD_MEMBERS_CHUNK", payload)
+        # If the guild was removed mid-flight, Pycord dropped the chunk we
+        # just delivered (its cache no longer has the guild) and left the request
+        # parked; resolve it directly. A no-op on the normal path, where
+        # Pycord has already resolved and removed the request itself.
+        _sdk_internals.resolve_pending_chunk(self._gateway._state, guild_id, nonce)
+
+    @staticmethod
+    def _presences_for(guild: Any, members: Any) -> list[Any]:
+        presences: list[Any] = []
+        for member in members:
+            presence = guild.presences.get(member.user_id)
+            if presence is not None and presence.status is not None:
+                presences.append(serializers.presence_payload(guild, member.user_id, presence.status))
+        return presences
+
+    @staticmethod
+    def _drop_departed_members(payloads: list[dict[str, Any]], present: Any) -> None:
+        """Strip members no longer in ``present`` (live user ids) from each chunk.
+
+        Filtering never adds members, so a query/user_ids/limit snapshot stays
+        a subset of itself; it only removes anyone who left between snapshot and
+        delivery. Presences are kept in lockstep with the members they describe.
+        """
+        for payload in payloads:
+            members = payload["members"]
+            kept = [m for m in members if int(m["user"]["id"]) in present]
+            if len(kept) == len(members):
+                continue
+            payload["members"] = kept
+            if "presences" in payload:
+                payload["presences"] = [p for p in payload["presences"] if int(p["user"]["id"]) in present]
+
+
+class FakeShard:
+    """The small interface consumed by Pycord's public ``ShardInfo``."""
+
+    def __init__(self, websocket: FakeWebSocket, dispatch: Any, reconnect: Callable[[int], None]) -> None:
+        self.ws = websocket
+        self._dispatch = dispatch
+        self._reconnect = reconnect
+
+    @property
+    def id(self) -> int:
+        return self.ws.shard_id
+
+    async def close(self) -> None:
+        await self.ws.close()
+
+    async def disconnect(self) -> None:
+        if not self.ws.open:
+            return
+        await self.close()
+        self._dispatch("shard_disconnect", self.id)
+
+    async def reconnect(self) -> None:
+        if self.ws.open:
+            return
+        self.ws.open = True
+        self._reconnect(self.id)
+
+
+class ShardRouter:
+    """Own fake shard connections and route each gateway event exactly once."""
+
+    def __init__(
+        self, backend: Backend, state: Any, dispatch: Any, shard_count: int, shard_ids: tuple[int, ...]
+    ):
+        self.shard_count = shard_count
+        self.shard_ids = shard_ids
+        self._backend = backend
+        self._state = state
+        self.gateways = {shard_id: FakeGateway(backend, state) for shard_id in shard_ids}
+        self.websockets = {
+            shard_id: FakeWebSocket(backend, self.gateways[shard_id], shard_id=shard_id)
+            for shard_id in shard_ids
+        }
+        self.shards = {
+            shard_id: FakeShard(self.websockets[shard_id], dispatch, self._reconnect)
+            for shard_id in shard_ids
+        }
+
+    def identify(self, shard_id: int, *, replay_guilds: bool = False) -> None:
+        gateway = self.gateways[shard_id]
+        cached_ids = (
+            {guild.id for guild in self._state.guilds if guild.shard_id == shard_id}
+            if replay_guilds
+            else set()
+        )
+        gateway.feed(
+            "READY",
+            {
+                "v": 10,
+                "user": dict(serializers.user_payload(self._backend.bot_user)),
+                "guilds": [],
+                "session_id": f"mockcord-session-{shard_id}",
+                "resume_gateway_url": "wss://mockcord.invalid",
+                "shard": [shard_id, self.shard_count],
+                # Pycord's sharded state expects the gateway to annotate READY.
+                "__shard_id__": shard_id,
+                "application": {"id": str(self._backend.application_id), "flags": 0},
+            },
+        )
+        if not replay_guilds:
+            return
+
+        current = {
+            guild.id: guild
+            for guild in self._backend.guilds.values()
+            if (guild.id >> 22) % self.shard_count == shard_id
+        }
+        for guild_id in cached_ids - current.keys():
+            gateway.feed("GUILD_DELETE", {"id": str(guild_id)})
+        for guild in current.values():
+            gateway.feed("GUILD_CREATE", serializers.guild_create_payload(self._backend, guild))
+
+    def _reconnect(self, shard_id: int) -> None:
+        self.identify(shard_id, replay_guilds=True)
+
+    def feed(self, event: str, payload: Mapping[str, Any]) -> None:
+        shard_id = self._event_shard_id(event, payload)
+        gateway = self.gateways.get(shard_id)
+        if gateway is not None and self.websockets[shard_id].open:
+            gateway.feed(event, payload)
+
+    def _event_shard_id(self, event: str, payload: Mapping[str, Any]) -> int:
+        # Application monetization events belong to shard zero, even when the
+        # entitlement grants access to a guild owned by another shard.
+        if event.startswith("ENTITLEMENT_"):
+            return 0
+        guild_id = payload.get("guild_id")
+        if guild_id is None and event in {"GUILD_CREATE", "GUILD_UPDATE", "GUILD_DELETE"}:
+            guild_id = payload.get("id")
+        if guild_id is None:
+            return 0
+        return (int(guild_id) >> 22) % self.shard_count

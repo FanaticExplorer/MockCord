@@ -1,0 +1,205 @@
+"""Discord wire-protocol enumerations used when building/parsing payloads.
+
+These mirror the integer values Discord sends so the framework reads as the
+protocol does, instead of scattering bare magic numbers across the actors,
+payload builders and route handlers. They are ``IntEnum`` so they compare and
+serialize transparently as the ints Pycord expects.
+"""
+
+from __future__ import annotations
+
+from enum import IntEnum
+
+
+class OptionType(IntEnum):
+    """Application-command option types."""
+
+    SUBCOMMAND = 1
+    SUBCOMMAND_GROUP = 2
+    STRING = 3
+    INTEGER = 4
+    BOOLEAN = 5
+    USER = 6
+    CHANNEL = 7
+    ROLE = 8
+    MENTIONABLE = 9
+    NUMBER = 10
+    ATTACHMENT = 11
+
+
+class AppCommandType(IntEnum):
+    """Application-command types (slash, user context menu, message context menu)."""
+
+    CHAT_INPUT = 1
+    USER = 2
+    MESSAGE = 3
+
+
+class InteractionType(IntEnum):
+    """Incoming interaction types."""
+
+    PING = 1
+    APPLICATION_COMMAND = 2
+    MESSAGE_COMPONENT = 3
+    APPLICATION_COMMAND_AUTOCOMPLETE = 4
+    MODAL_SUBMIT = 5
+
+
+class ComponentType(IntEnum):
+    """Message-component types from the current Discord wire protocol."""
+
+    ACTION_ROW = 1
+    BUTTON = 2
+    SELECT = 3  # Pycord's wire name; STRING_SELECT remains the public alias.
+    STRING_SELECT = 3
+    TEXT_INPUT = 4
+    USER_SELECT = 5
+    ROLE_SELECT = 6
+    MENTIONABLE_SELECT = 7
+    CHANNEL_SELECT = 8
+    SECTION = 9
+    TEXT_DISPLAY = 10
+    THUMBNAIL = 11
+    MEDIA_GALLERY = 12
+    FILE = 13
+    SEPARATOR = 14
+    CONTAINER = 17
+    LABEL = 18
+    FILE_UPLOAD = 19
+    RADIO_GROUP = 21
+    CHECKBOX_GROUP = 22
+    CHECKBOX = 23
+
+
+#: All select-menu component types (string + entity selects).
+SELECT_TYPES = (
+    ComponentType.STRING_SELECT,
+    ComponentType.USER_SELECT,
+    ComponentType.ROLE_SELECT,
+    ComponentType.MENTIONABLE_SELECT,
+    ComponentType.CHANNEL_SELECT,
+)
+
+
+class ChannelType(IntEnum):
+    """Channel types (the subset the backend models).
+
+    Partial by design — add members here as the backend grows to support more
+    channel kinds; ``discord.ChannelType`` is the full reference. Do not fall
+    back to bare integer literals for an unlisted type.
+    """
+
+    TEXT = 0
+    DM = 1
+    VOICE = 2
+    CATEGORY = 4
+    NEWS = 5
+    NEWS_THREAD = 10
+    PUBLIC_THREAD = 11
+    PRIVATE_THREAD = 12
+    STAGE_VOICE = 13
+    FORUM = 15
+
+
+#: Channel kinds members can be voice-connected to.
+VOICE_CHANNEL_TYPES = (ChannelType.VOICE, ChannelType.STAGE_VOICE)
+
+
+class AuditLogAction(IntEnum):
+    """Audit-log action types (the subset MockCord records).
+
+    Only actions the backend actually performs are listed — MockCord never
+    fabricates audit entries for things it cannot do. ``discord.AuditLogAction``
+    is the full reference.
+    """
+
+    GUILD_UPDATE = 1
+    CHANNEL_CREATE = 10
+    CHANNEL_UPDATE = 11
+    CHANNEL_DELETE = 12
+    MEMBER_KICK = 20
+    MEMBER_PRUNE = 21
+    MEMBER_BAN = 22
+    MEMBER_UNBAN = 23
+    MEMBER_UPDATE = 24
+    MEMBER_ROLE_UPDATE = 25
+    MEMBER_MOVE = 26
+    MEMBER_DISCONNECT = 27
+    ROLE_CREATE = 30
+    ROLE_UPDATE = 31
+    ROLE_DELETE = 32
+    MESSAGE_BULK_DELETE = 73
+    INTEGRATION_DELETE = 82
+    SCHEDULED_EVENT_CREATE = 100
+    SCHEDULED_EVENT_UPDATE = 101
+    SCHEDULED_EVENT_DELETE = 102
+    SOUNDBOARD_SOUND_CREATE = 130
+    SOUNDBOARD_SOUND_UPDATE = 131
+    SOUNDBOARD_SOUND_DELETE = 132
+    VOICE_CHANNEL_STATUS_CREATE = 192
+    VOICE_CHANNEL_STATUS_DELETE = 193
+    ONBOARDING_UPDATE = 167
+
+
+class MessageType(IntEnum):
+    """Message types."""
+
+    DEFAULT = 0
+    RECIPIENT_ADD = 1
+    RECIPIENT_REMOVE = 2
+    CALL = 3
+    CHANNEL_NAME_CHANGE = 4
+    CHANNEL_ICON_CHANGE = 5
+    PINS_ADD = 6
+    NEW_MEMBER = 7
+    PREMIUM_GUILD_SUBSCRIPTION = 8
+    PREMIUM_GUILD_TIER_1 = 9
+    PREMIUM_GUILD_TIER_2 = 10
+    PREMIUM_GUILD_TIER_3 = 11
+    CHANNEL_FOLLOW_ADD = 12
+    GUILD_STREAM = 13
+    GUILD_DISCOVERY_DISQUALIFIED = 14
+    GUILD_DISCOVERY_REQUALIFIED = 15
+    GUILD_DISCOVERY_GRACE_PERIOD_INITIAL_WARNING = 16
+    GUILD_DISCOVERY_GRACE_PERIOD_FINAL_WARNING = 17
+    THREAD_CREATED = 18
+    REPLY = 19
+    CHAT_INPUT_COMMAND = 20
+    THREAD_STARTER_MESSAGE = 21
+    GUILD_INVITE_REMINDER = 22
+    CONTEXT_MENU_COMMAND = 23
+    AUTO_MODERATION_ACTION = 24
+    ROLE_SUBSCRIPTION_PURCHASE = 25
+    INTERACTION_PREMIUM_UPSELL = 26
+    STAGE_START = 27
+    STAGE_END = 28
+    STAGE_SPEAKER = 29
+    STAGE_RAISE_HAND = 30
+    STAGE_TOPIC = 31
+    GUILD_APPLICATION_PREMIUM_SUBSCRIPTION = 32
+    GUILD_INCIDENT_ALERT_MODE_ENABLED = 36
+    GUILD_INCIDENT_ALERT_MODE_DISABLED = 37
+    GUILD_INCIDENT_REPORT_RAID = 38
+    GUILD_INCIDENT_REPORT_FALSE_ALARM = 39
+    PURCHASE_NOTIFICATION = 44
+    POLL_RESULT = 46
+    EMOJI_ADDED = 63
+
+
+class OverwriteType(IntEnum):
+    """Permission-overwrite target types."""
+
+    ROLE = 0
+    MEMBER = 1
+
+
+class CallbackType(IntEnum):
+    """Interaction-response callback types."""
+
+    PONG = 1
+    CHANNEL_MESSAGE_WITH_SOURCE = 4
+    DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE = 5
+    DEFERRED_UPDATE_MESSAGE = 6
+    UPDATE_MESSAGE = 7
+    APPLICATION_COMMAND_AUTOCOMPLETE_RESULT = 8
+    MODAL = 9

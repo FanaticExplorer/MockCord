@@ -1,0 +1,45 @@
+# Virtual environments
+.venv/
+.venv-*/
+venv/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Tooling caches
+.cache/
+.benchmarks/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+node_modules/
+npm-debug.log*
+*.tsbuildinfo
+
+# Editors
+.idea/
+.vscode/
+
+# Local agent/planning files (not part of the project)
+PLAN.md
+.claude/
+site/
+
+# Share the MockCord skill, while keeping other local agent files private.
+!.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/mockcord/
+
+docs/plans/
+docs/reviews/
+
+# Local Discord visual references (never committed or packaged)
+.discord-reference-captures/

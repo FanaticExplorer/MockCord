@@ -1,0 +1,261 @@
+import discord
+
+
+def _rule_kwargs(keywords):
+    return dict(
+        name="No badwords",
+        event_type=discord.AutoModEventType.message_send,
+        trigger_type=discord.AutoModTriggerType.keyword,
+        trigger_metadata=discord.AutoModTriggerMetadata(keyword_filter=keywords),
+        actions=[
+            discord.AutoModAction(
+                discord.AutoModActionType.block_message,
+                discord.AutoModActionMetadata(custom_message="blocked"),
+            )
+        ],
+        enabled=True,
+    )
+
+
+def _keyword_rule_kwargs():
+    return _rule_kwargs(["badword"])
+
+
+def _create_rule(guild, **kwargs):
+    return guild.create_auto_moderation_rule(**kwargs)
+
+
+def _trigger(rule):
+    return rule.trigger_metadata
+
+
+async def _fetch_rules(guild):
+    return await guild.fetch_auto_moderation_rules()
+
+
+async def _fetch_rule(guild, rule_id):
+    return await guild.fetch_auto_moderation_rule(rule_id)
+
+
+async def test_rule_crud(env, channel):
+    guild = env.bot.get_guild(env.guild.id)
+    rule = await _create_rule(guild, **_keyword_rule_kwargs())
+    await env.settle()
+
+    assert "AUTO_MODERATION_RULE_CREATE" in env.transcript()
+    assert rule.id in env.backend.get_guild(env.guild.id).auto_mod_rules
+
+    fetched = await _fetch_rules(guild)
+    assert [r.name for r in fetched] == ["No badwords"]
+
+    await rule.delete()
+    await env.settle()
+    assert rule.id not in env.backend.get_guild(env.guild.id).auto_mod_rules
+
+
+async def test_rule_fetch_single_and_edit(env, channel):
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(name="Exempt")
+    rule = await _create_rule(guild, **_keyword_rule_kwargs())
+    await env.settle()
+
+    # GET a single rule by id.
+    fetched = await _fetch_rule(guild, rule.id)
+    assert fetched.id == rule.id
+    assert fetched.name == "No badwords"
+
+    # PATCH it, including the exempt role/channel lists (coerced to int ids).
+    await rule.edit(
+        name="Renamed",
+        enabled=False,
+        exempt_roles=[role],
+        exempt_channels=[guild.get_channel(channel.id)],
+    )
+    await env.settle()
+
+    backend_rule = env.backend.get_auto_mod_rule(env.guild.id, rule.id)
+    assert backend_rule.name == "Renamed"
+    assert backend_rule.enabled is False
+    assert role.id in backend_rule.exempt_roles
+    assert channel.id in backend_rule.exempt_channels
+
+
+async def test_keyword_rule_blocks_message(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_keyword_rule_kwargs())
+    await env.settle()
+
+    await alice.send(channel, "this contains a badword!")
+    await env.settle()
+
+    # The message was blocked: it appears nowhere, and an execution event fired.
+    assert channel.history() == []
+    assert "AUTO_MODERATION_ACTION_EXECUTION" in env.transcript()
+
+
+async def test_unhashable_keyword_rule_blocks_message(env, channel, alice):
+    class UnhashableKeyword(str):
+        __hash__ = None
+
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_rule_kwargs([UnhashableKeyword("badword")]))
+    await env.settle()
+
+    await alice.send(channel, "a clean message")
+    await alice.send(channel, "this contains a BADWORD!")
+    await env.settle()
+
+    assert len(channel.history()) == 1
+    assert channel.history()[0].content == "a clean message"
+    assert "AUTO_MODERATION_ACTION_EXECUTION" in env.transcript()
+
+
+async def test_clean_message_passes(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_keyword_rule_kwargs())
+    await env.settle()
+
+    await alice.send(channel, "a perfectly fine message")
+    await env.settle()
+    assert len(channel.history()) == 1
+
+
+async def test_bare_keyword_matches_whole_word_only(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_rule_kwargs(["spam"]))
+    await env.settle()
+
+    await alice.send(channel, "delicious spammer recipe")  # substring, not a whole word
+    await env.settle()
+    assert len(channel.history()) == 1  # not blocked
+
+    await alice.send(channel, "this is spam")  # whole word: blocked
+    await env.settle()
+    assert len(channel.history()) == 1  # history unchanged — second message dropped
+
+
+async def test_wildcard_keyword_matches_substring(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_rule_kwargs(["*spam*"]))
+    await env.settle()
+
+    await alice.send(channel, "delicious spammer recipe")  # substring match via wildcard
+    await env.settle()
+    assert channel.history() == []
+
+
+def _mention_spam_rule_kwargs(limit):
+    return dict(
+        name="No mention spam",
+        event_type=discord.AutoModEventType.message_send,
+        trigger_type=discord.AutoModTriggerType.mention_spam,
+        trigger_metadata=discord.AutoModTriggerMetadata(mention_total_limit=limit),
+        actions=[
+            discord.AutoModAction(
+                discord.AutoModActionType.block_message,
+                discord.AutoModActionMetadata(custom_message="blocked"),
+            )
+        ],
+        enabled=True,
+    )
+
+
+async def test_mention_spam_blocks_over_limit(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_mention_spam_rule_kwargs(2))
+    await env.settle()
+
+    bob = env.guild.add_member(env.create_user("bob"))
+    carol = env.guild.add_member(env.create_user("carol"))
+    await alice.send(channel, f"{alice.mention} {bob.mention} {carol.mention} look here")
+    await env.settle()
+
+    assert channel.history() == []
+    assert "AUTO_MODERATION_ACTION_EXECUTION" in env.transcript()
+
+
+async def test_mention_spam_allows_under_limit(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_mention_spam_rule_kwargs(3))
+    await env.settle()
+
+    bob = env.guild.add_member(env.create_user("bob"))
+    await alice.send(channel, f"hi {alice.mention} {bob.mention}")
+    await env.settle()
+
+    assert len(channel.history()) == 1
+
+
+async def test_mention_spam_counts_unique_mentions(env, channel, alice):
+    # Discord's mention_total_limit counts unique mentions, so spamming the same
+    # user repeatedly stays under a limit of 2.
+    guild = env.bot.get_guild(env.guild.id)
+    await _create_rule(guild, **_mention_spam_rule_kwargs(2))
+    await env.settle()
+
+    await alice.send(channel, f"{alice.mention} {alice.mention} {alice.mention}")
+    await env.settle()
+
+    assert len(channel.history()) == 1
+
+
+async def test_sdk_trigger_inputs_and_responses_are_detached(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    keywords = ["original"]
+    kwargs = _rule_kwargs(keywords)
+    rule = await _create_rule(guild, **kwargs)
+    keywords[:] = ["submitted"]
+    kwargs["trigger_metadata"].keyword_filter.append("trigger")
+    _trigger(rule).keyword_filter[:] = ["returned"]
+
+    fetched = await _fetch_rule(guild, rule.id)
+    listed = (await _fetch_rules(guild))[0]
+    _trigger(fetched).keyword_filter[:] = ["fetched"]
+    assert _trigger(listed).keyword_filter == ["original"]
+    _trigger(listed).keyword_filter[:] = ["listed"]
+    assert _trigger(await _fetch_rule(guild, rule.id)).keyword_filter == ["original"]
+
+    await alice.send(channel, "original")
+    assert channel.history() == []
+    await alice.send(channel, "submitted returned fetched listed trigger")
+    assert len(channel.history()) == 1
+
+    replacement = ["replacement"]
+    trigger = discord.AutoModTriggerMetadata(keyword_filter=replacement)
+    edited = await rule.edit(trigger_metadata=trigger)
+    replacement[:] = ["edited input"]
+    trigger.keyword_filter.append("edited trigger")
+    _trigger(edited).keyword_filter[:] = ["edited response"]
+    assert _trigger(await _fetch_rule(guild, rule.id)).keyword_filter == ["replacement"]
+    await alice.send(channel, "replacement")
+    assert len(channel.history()) == 1
+    await alice.send(channel, "original")
+    assert len(channel.history()) == 2
+    await env.settle()
+    assert "AUTO_MODERATION_RULE_UPDATE" in env.transcript()
+
+
+async def test_all_matching_rules_emit_actions_in_filter_order(env, channel, alice):
+    guild = env.bot.get_guild(env.guild.id)
+    kwargs = _rule_kwargs(["later", "earlier"])
+    kwargs["actions"].append(
+        discord.AutoModAction(
+            discord.AutoModActionType.send_alert_message,
+            discord.AutoModActionMetadata(channel_id=channel.id),
+        )
+    )
+    first = await _create_rule(guild, **kwargs)
+    second = await _create_rule(guild, **_rule_kwargs(["earlier"]))
+    await alice.send(channel, "earlier then later")
+    await env.settle()
+    assert channel.history() == []
+    executions = [
+        payload
+        for kind, event, payload in env.backend.transcript
+        if kind == "GATEWAY" and event == "AUTO_MODERATION_ACTION_EXECUTION"
+    ]
+    assert [(p["rule_id"], p["matched_keyword"], p["action"]["type"]) for p in executions] == [
+        (str(first.id), "later", 1),
+        (str(first.id), "later", 2),
+        (str(second.id), "earlier", 1),
+    ]

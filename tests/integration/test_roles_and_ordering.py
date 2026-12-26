@@ -1,0 +1,200 @@
+import discord
+
+
+async def test_fetch_role(env):
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(name="Mods")
+    await env.settle()
+
+    fetched = await guild.fetch_role(role.id)
+    assert fetched.id == role.id
+    assert fetched.name == "Mods"
+
+
+async def test_role_edit_applies_and_audits(env):
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(name="Helper", colour=discord.Colour(0x111111))
+    await env.settle()
+
+    await role.edit(
+        name="Senior Helper",
+        colour=discord.Colour(0x00FF00),
+        hoist=True,
+        mentionable=True,
+        permissions=discord.Permissions(manage_messages=True),
+    )
+    await env.settle()
+
+    backend_role = env.backend.get_role(env.guild.id, role.id)
+    assert backend_role.name == "Senior Helper"
+    assert backend_role.color == 0x00FF00
+    assert backend_role.hoist is True
+    assert backend_role.mentionable is True
+    assert backend_role.permissions == discord.Permissions(manage_messages=True).value
+    # The edit was journalled to the audit log (ROLE_UPDATE = 31).
+    assert 31 in {e.action_type for e in env.guild.audit_log()}
+
+
+async def test_edit_role_positions(env):
+    guild = env.bot.get_guild(env.guild.id)
+    low = await guild.create_role(name="Low")
+    high = await guild.create_role(name="High")
+    await env.settle()
+
+    # Both roles sit below the bot's managed role; swapping them is a legal move
+    # (neither crosses the bot's top role, which Discord would forbid).
+    low_pos = guild.get_role(low.id).position
+    high_pos = guild.get_role(high.id).position
+    await guild.edit_role_positions({low: high_pos, high: low_pos})
+    await env.settle()
+
+    assert env.backend.get_role(guild.id, low.id).position == high_pos
+    assert env.backend.get_role(guild.id, high.id).position == low_pos
+    # The cache saw the GUILD_ROLE_UPDATE events.
+    assert guild.get_role(low.id).position == high_pos
+
+
+async def test_create_role_announces_position_shifts(env):
+    guild = env.bot.get_guild(env.guild.id)
+    await guild.create_role(name="admin")
+    await guild.create_role(name="mod")
+    await env.settle()
+
+    # Each create inserts at position 1 and bumps every existing role up; the
+    # backend announces each shift with GUILD_ROLE_UPDATE (after the create, as
+    # real Discord does), so every cached position matches the backend's.
+    backend_guild = env.backend.get_guild(env.guild.id)
+    for backend_role in backend_guild.roles.values():
+        cached = guild.get_role(backend_role.id)
+        assert cached is not None
+        assert cached.position == backend_role.position
+    assert backend_guild.roles[guild.id].position == 0
+
+    # Each create lands first, then the shift updates it caused.
+    role_events = [
+        (name, payload["role"]["name"])
+        for _, name, payload in env.backend.transcript
+        if name in ("GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE")
+    ]
+    assert role_events[:2] == [("GUILD_ROLE_CREATE", "admin"), ("GUILD_ROLE_UPDATE", "TestBot")]
+    assert role_events[2] == ("GUILD_ROLE_CREATE", "mod")
+    assert all(name == "GUILD_ROLE_UPDATE" for name, _ in role_events[3:])
+
+    # The bot's managed role rides on top of the hierarchy, so hierarchy checks
+    # like "bot must outrank target" see a true ordering.
+    assert guild.me.top_role.position == max(r.position for r in backend_guild.roles.values())
+
+
+async def test_delete_role_leaves_position_gap(env):
+    guild = env.bot.get_guild(env.guild.id)
+    low = await guild.create_role(name="low")
+    mid = await guild.create_role(name="mid")
+    await env.settle()
+
+    await mid.delete()
+    await env.settle()
+
+    # Discord does not renumber positions on delete: the hole at 1 stays a hole.
+    assert env.backend.get_role(guild.id, low.id).position == 2
+    # Pycord's role-delete parser decrements cached positions. Backend state
+    # remains the shared observable record.
+    assert guild.get_role(low.id).position == 1
+
+
+async def test_role_colour_reaches_the_cache(env):
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(name="Tinted", colour=discord.Colour(0x112233))
+    await env.settle()
+
+    # Pycord reads the role "colors" object (primary/secondary/tertiary);
+    # the deprecated flat "color" field alone leaves every cached colour at 0.
+    assert role.colour == discord.Colour(0x112233)
+    cached = guild.get_role(role.id)
+    assert cached.colour == discord.Colour(0x112233)
+    if hasattr(cached, "secondary_colour"):
+        assert cached.secondary_colour is None
+
+
+async def test_guild_roles_list_sorted_by_id(env):
+    odd = env.create_guild("Odd", id=8_000_000_000_000_000_000)
+    await env.settle()
+    guild = env.bot.get_guild(odd.id)
+    await guild.create_role(name="one")
+    await guild.create_role(name="two")
+    await env.settle()
+
+    # Real Discord returns a guild's roles sorted by id ascending — with an
+    # explicit guild id the @everyone role's snowflake is the largest, so
+    # insertion order alone would wrongly put it first.
+    fetched = await guild.fetch_roles()
+    ids = [r.id for r in fetched]
+    assert ids == sorted(ids)
+    assert ids[-1] == odd.id
+
+
+async def test_reorder_cannot_lift_role_above_bot(env):
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(name="Climber")
+    await env.settle()
+
+    # The bot's managed role stays on top; lifting another role to/above it is
+    # rejected, exactly as real Discord rejects elevating a role past your own.
+    try:
+        await guild.edit_role_positions({role: 99})
+    except discord.Forbidden as exc:
+        assert exc.code == 50013
+    else:
+        raise AssertionError("expected Forbidden when lifting a role above the bot")
+
+
+async def test_move_channel_position(env):
+    guild = env.bot.get_guild(env.guild.id)
+    await guild.create_text_channel("first")  # a sibling so the move actually reorders
+    second = await guild.create_text_channel("second")
+    await env.settle()
+
+    # Channel.move routes through the bulk-update endpoint.
+    await guild.get_channel(second.id).move(beginning=True)
+    await env.settle()
+
+    assert env.backend.get_channel(second.id).position == 0
+
+
+async def test_create_channel_honours_explicit_position(env):
+    guild = env.bot.get_guild(env.guild.id)
+    await guild.create_text_channel("first")
+    pinned = await guild.create_text_channel("pinned", position=0)
+    await env.settle()
+
+    # An explicit position is wired through rather than overwritten with the
+    # append-to-end default (it is a modelled field, so it must not be dropped).
+    assert env.backend.get_channel(pinned.id).position == 0
+
+
+async def test_move_channel_into_category(env):
+    guild = env.bot.get_guild(env.guild.id)
+    category = await guild.create_category("Cat")
+    channel = await guild.create_text_channel("topic")
+    await env.settle()
+
+    await guild.get_channel(channel.id).move(beginning=True, category=category)
+    await env.settle()
+
+    assert env.backend.get_channel(channel.id).parent_id == category.id
+
+
+async def test_reorder_requires_manage_roles(env):
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(name="Plain")
+    await env.settle()
+
+    mask = ~discord.Permissions(manage_roles=True).value
+    for backend_role in env.backend.get_guild(env.guild.id).roles.values():
+        backend_role.permissions &= mask
+
+    try:
+        await guild.edit_role_positions({role: 3})
+    except discord.Forbidden as exc:
+        assert exc.code == 50013
+    else:
+        raise AssertionError("expected Forbidden when lacking manage_roles")

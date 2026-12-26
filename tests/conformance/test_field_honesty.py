@@ -1,0 +1,514 @@
+"""Write-projection conformance: edit handlers must never silently drop a field.
+
+The route table fails loudly on an unimplemented *route*; this proves the same
+guarantee at the *field* level. An unrecognised edit field raises
+``UnsupportedField`` (which the transports deliberately do not disguise as an
+``HTTPException``, so a broad ``except`` cannot swallow a parity gap), while the
+fields a supported area implies are actually wired through to backend state.
+
+Division of labour with ``test_field_honesty_fuzz.py``: the fuzzer sweeps raw
+*loudness* (an undeclared key raises) across every honesty-vetted route, so this
+file does not re-hand-roll per-route ``dispatch(..., {"made_up": 1})`` cases. What
+lives here is what the fuzzer cannot prove — that declared keys reach backend state
+(the ``*_fields_apply`` cases), that loudness survives the *real* Pycord client
+(not just raw ``dispatch``), and the branches the fuzzer's single-world probe does
+not reach (e.g. forum thread create).
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import io
+from dataclasses import fields
+from datetime import timedelta
+
+import discord
+import pytest
+
+from mockcord.backend.models import Channel
+from mockcord.enums import ChannelType
+from mockcord.http import router
+
+
+async def test_unsupported_field_is_not_swallowable_as_httpexception(env):
+    """The gap must survive a bot's broad ``except discord.HTTPException``."""
+    # UnsupportedField is a parity signal, not a Discord error response — so it
+    # must not be an HTTPException, exactly like RouteNotImplemented.
+    assert not issubclass(router.UnsupportedField, discord.HTTPException)
+
+    guild = env.bot.get_guild(env.guild.id)
+    vc = await guild.create_voice_channel("Voice")
+    await env.settle()
+
+    # Pycord's VoiceChannel.edit forwards video_quality_mode, which mockcord
+    # does not model: the edit must raise loudly rather than appear to succeed.
+    with pytest.raises(router.UnsupportedField):
+        try:
+            await vc.edit(video_quality_mode=discord.VideoQualityMode.full)
+        except discord.HTTPException:  # pragma: no cover - would mean the gap was swallowed
+            pytest.fail("a parity gap was disguised as discord.HTTPException")
+
+
+async def test_voice_channel_edit_fields_apply(env):
+    """Fields a ✅ area implies are wired through, not silently dropped."""
+    guild = env.bot.get_guild(env.guild.id)
+    vc = await guild.create_voice_channel("Voice")
+    await env.settle()
+
+    await vc.edit(bitrate=96000, user_limit=7, rtc_region="us-east")
+    await env.settle()
+
+    backend_channel = env.backend.get_channel(vc.id)
+    assert backend_channel.bitrate == 96000
+    assert backend_channel.user_limit == 7
+    assert backend_channel.rtc_region == "us-east"
+
+
+async def test_text_channel_edit_supported_fields_apply(env, channel):
+    """Common TextChannel.edit fields all take effect (none falsely rejected)."""
+    sdk_channel = env.bot.get_channel(channel.id)
+    await sdk_channel.edit(name="renamed", topic="new topic", slowmode_delay=10)
+    await env.settle()
+
+    backend_channel = env.backend.get_channel(channel.id)
+    assert backend_channel.name == "renamed"
+    assert backend_channel.topic == "new topic"
+    assert backend_channel.rate_limit_per_user == 10
+
+
+async def test_channel_edit_rejects_unknown_fields_before_mutation(env, channel, monkeypatch):
+    model = env.backend.get_channel(channel.id)
+    before = copy.deepcopy(model)
+    assert "nsfw" not in {field.name for field in fields(Channel)}
+    assert "nsfw" not in router.dispatch(env.backend, "GET", f"/channels/{channel.id}")
+    assert "nsfw_level" not in router.dispatch(env.backend, "GET", f"/guilds/{env.guild.id}")
+    events = []
+    emit = env.backend.emit
+
+    def capture(event, payload):
+        events.append((event, payload))
+        emit(event, payload)
+
+    monkeypatch.setattr(env.backend, "emit", capture)
+    with pytest.raises(ValueError, match="Unsupported channel field"):
+        env.backend.edit_channel(channel.id, {"name": "renamed", "unmodeled": True})
+
+    assert model == before
+    assert events == []
+
+
+async def test_text_channel_edit_rejects_explicit_field_atomically(env, channel, monkeypatch):
+    sdk_channel = env.bot.get_channel(channel.id)
+    backend_channel = env.backend.get_channel(channel.id)
+    before = copy.deepcopy(backend_channel)
+    events = []
+    emit = env.backend.emit
+
+    def capture(event, payload):
+        events.append((event, payload))
+        emit(event, payload)
+
+    monkeypatch.setattr(env.backend, "emit", capture)
+    with pytest.raises(router.UnsupportedField) as exc:
+        await sdk_channel.edit(name="renamed", nsfw=True)
+
+    assert "nsfw" in exc.value.fields
+    assert backend_channel == before
+    assert events == []
+
+
+async def test_role_edit_supported_fields_apply(env):
+    """Role.edit's full supported field set is honoured."""
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(name="Mods")
+    await env.settle()
+
+    await role.edit(
+        name="Admins",
+        colour=discord.Colour(0x00FF00),
+        hoist=True,
+        mentionable=True,
+        permissions=discord.Permissions(manage_messages=True),
+    )
+    await env.settle()
+
+    backend_role = env.backend.get_role(guild.id, role.id)
+    assert backend_role.name == "Admins"
+    assert backend_role.hoist is True
+    assert backend_role.mentionable is True
+    assert backend_role.permissions == discord.Permissions(manage_messages=True).value
+
+
+async def test_webhook_edit_supported_fields_apply(env, channel):
+    """Webhook.edit(name=...) is honoured (avatar would reject loudly)."""
+    sdk_channel = env.bot.get_channel(channel.id)
+    webhook = await sdk_channel.create_webhook(name="hook")
+    await env.settle()
+
+    await webhook.edit(name="renamed-hook")
+    await env.settle()
+
+    assert env.backend.get_webhook(webhook.id).name == "renamed-hook"
+
+
+async def test_channel_edit_parent_applies(env, channel):
+    """Moving a channel into a category wires parent_id through (coerced to int).
+
+    Only ``parent_id`` reaches this handler: a position-carrying edit routes
+    through the (unimplemented) bulk-move endpoint, so it is not exercised here.
+    """
+    guild = env.bot.get_guild(env.guild.id)
+    category = await guild.create_category("Cat")
+    sdk_channel = env.bot.get_channel(channel.id)
+    await env.settle()
+
+    await sdk_channel.edit(category=category)
+    await env.settle()
+
+    backend_channel = env.backend.get_channel(channel.id)
+    assert backend_channel.parent_id == category.id
+    assert isinstance(backend_channel.parent_id, int)
+
+
+async def test_guild_edit_channel_pointers_apply(env):
+    """Guild.edit's rules/public-updates channel pointers are wired through."""
+    guild = env.bot.get_guild(env.guild.id)
+    rules = await guild.create_text_channel("rules")
+    updates = await guild.create_text_channel("mod-updates")
+    await env.settle()
+
+    await guild.edit(rules_channel=rules, public_updates_channel=updates)
+    await env.settle()
+
+    backend_guild = env.backend.get_guild(guild.id)
+    assert backend_guild.rules_channel_id == rules.id
+    assert backend_guild.public_updates_channel_id == updates.id
+
+
+async def test_guild_template_fields_apply(env):
+    """Guild template create/edit route their declared fields into state."""
+    guild_id = env.guild.id
+    created = router.dispatch(
+        env.backend,
+        "POST",
+        f"/guilds/{guild_id}/templates",
+        json={"name": "base", "description": "desc"},
+    )
+    assert created["name"] == "base"
+    assert created["description"] == "desc"
+
+    updated = router.dispatch(
+        env.backend,
+        "PATCH",
+        f"/guilds/{guild_id}/templates/{created['code']}",
+        json={"name": "renamed", "description": None},
+    )
+    assert updated["code"] == created["code"]
+    assert updated["name"] == "renamed"
+    assert updated["description"] is None
+
+
+async def test_guild_onboarding_fields_apply(env, channel):
+    """Onboarding prompt/option fields reach state through the route contract."""
+    guild_id = env.guild.id
+    prompt = {
+        "id": "101",
+        "type": 1,
+        "title": "Question",
+        "options": [
+            {
+                "id": "202",
+                "title": "Option",
+                "description": "",
+                "channel_ids": [str(channel.id)],
+                "role_ids": [],
+                "emoji_name": "🔥",
+            }
+        ],
+        "single_select": True,
+        "required": False,
+        "in_onboarding": False,
+    }
+    updated = router.dispatch(
+        env.backend,
+        "PUT",
+        f"/guilds/{guild_id}/onboarding",
+        json={
+            "prompts": [prompt],
+            "default_channel_ids": [str(channel.id)],
+            "enabled": False,
+            "mode": 1,
+        },
+    )
+    assert updated["mode"] == 1
+    assert updated["enabled"] is False
+    assert updated["default_channel_ids"] == [str(channel.id)]
+    assert updated["prompts"][0]["title"] == "Question"
+    assert updated["prompts"][0]["type"] == 1
+    assert updated["prompts"][0]["options"][0]["title"] == "Option"
+    assert updated["prompts"][0]["options"][0]["channel_ids"] == [str(channel.id)]
+    assert updated["prompts"][0]["options"][0]["emoji_name"] == "🔥"
+    assert router.dispatch(env.backend, "GET", f"/guilds/{guild_id}/onboarding") == updated
+
+
+async def test_guild_incident_actions_fields_apply(env):
+    guild_id = env.guild.id
+    invites = (env.now() + timedelta(hours=1)).isoformat()
+    dms = (env.now() + timedelta(hours=2)).isoformat()
+    updated = router.dispatch(
+        env.backend,
+        "PUT",
+        f"/guilds/{guild_id}/incident-actions",
+        json={"invites_disabled_until": invites},
+    )
+    assert updated == {"invites_disabled_until": invites, "dms_disabled_until": None}
+    assert router.dispatch(env.backend, "GET", f"/guilds/{guild_id}")["incidents_data"] == updated
+
+    partial = router.dispatch(
+        env.backend,
+        "PUT",
+        f"/guilds/{guild_id}/incident-actions",
+        json={"dms_disabled_until": dms},
+    )
+    assert partial == {"invites_disabled_until": invites, "dms_disabled_until": dms}
+    cleared = router.dispatch(
+        env.backend,
+        "PUT",
+        f"/guilds/{guild_id}/incident-actions",
+        json={"invites_disabled_until": None},
+    )
+    assert cleared == {"invites_disabled_until": None, "dms_disabled_until": dms}
+
+
+async def test_application_settings_fields_apply(env):
+    updated = router.dispatch(
+        env.backend,
+        "PATCH",
+        "/applications/@me",
+        json={
+            "description": "Test application",
+            "tags": ["tools"],
+            "terms_of_service_url": "https://example.com/terms",
+            "privacy_policy_url": "https://example.com/privacy",
+            "interactions_endpoint_url": "https://example.com/interactions",
+            "role_connections_verification_url": "https://example.com/verify",
+            "custom_install_url": "https://example.com/install",
+            "event_webhooks_url": "https://example.com/events",
+            "event_webhooks_status": 2,
+            "event_webhooks_types": ["APPLICATION_AUTHORIZED"],
+            "install_params": {"scopes": ["bot"], "permissions": "2048"},
+            "integration_types_config": {
+                "0": {"oauth2_install_params": {"scopes": ["bot"], "permissions": "8"}}
+            },
+            "flags": 1 << 19,
+        },
+    )
+    assert updated["description"] == "Test application"
+    assert updated["tags"] == ["tools"]
+    assert updated["terms_of_service_url"] == "https://example.com/terms"
+    assert updated["privacy_policy_url"] == "https://example.com/privacy"
+    assert updated["interactions_endpoint_url"] == "https://example.com/interactions"
+    assert updated["role_connections_verification_url"] == "https://example.com/verify"
+    assert updated["custom_install_url"] == "https://example.com/install"
+    assert updated["event_webhooks_url"] == "https://example.com/events"
+    assert updated["event_webhooks_status"] == 2
+    assert updated["event_webhooks_types"] == ["APPLICATION_AUTHORIZED"]
+    assert updated["install_params"] == {"scopes": ["bot"], "permissions": "2048"}
+    assert updated["integration_types_config"] == {
+        "0": {
+            "oauth2_install_params": {
+                "scopes": ["bot"],
+                "permissions": "8",
+            }
+        }
+    }
+    assert updated["flags"] == 1 << 19
+    assert router.dispatch(env.backend, "GET", "/oauth2/applications/@me") == updated
+
+    partial = router.dispatch(env.backend, "PATCH", "/applications/@me", json={"tags": ["other"]})
+    assert partial["tags"] == ["other"]
+    assert partial["description"] == "Test application"
+    assert partial["install_params"] == {"scopes": ["bot"], "permissions": "2048"}
+    assert partial["integration_types_config"] == updated["integration_types_config"]
+    assert partial["flags"] == 1 << 19
+
+    with pytest.raises(router.UnsupportedField) as error:
+        router.dispatch(env.backend, "PATCH", "/applications/@me", json={"icon": None})
+    assert error.value.fields == ["icon"]
+    assert router.dispatch(env.backend, "GET", "/oauth2/applications/@me") == partial
+
+
+# --- create-projection honesty: the same guarantee at creation time ----------
+
+
+async def test_create_voice_channel_unmodelled_field_rejected(env):
+    """An unmodelled create field surfaces loudly, not as a swallowable error."""
+    guild = env.bot.get_guild(env.guild.id)
+    with pytest.raises(router.UnsupportedField):
+        try:
+            await guild.create_voice_channel("V", video_quality_mode=discord.VideoQualityMode.full)
+        except discord.HTTPException:  # pragma: no cover - would mean the gap was swallowed
+            pytest.fail("a create parity gap was disguised as discord.HTTPException")
+
+
+async def test_create_text_channel_supported_fields_apply(env):
+    """TextChannel create fields are wired through, not silently dropped."""
+    guild = env.bot.get_guild(env.guild.id)
+    channel = await guild.create_text_channel("support", topic="help here", slowmode_delay=5)
+    await env.settle()
+
+    backend_channel = env.backend.get_channel(channel.id)
+    assert backend_channel.topic == "help here"
+    assert backend_channel.rate_limit_per_user == 5
+
+
+async def test_create_text_channel_rejects_explicit_field_atomically(env, monkeypatch):
+    guild = env.bot.get_guild(env.guild.id)
+    backend_guild = env.backend.get_guild(env.guild.id)
+    channel_ids = set(env.backend.channels)
+    guild_channel_ids = list(backend_guild.channel_ids)
+    events = []
+    emit = env.backend.emit
+
+    def capture(event, payload):
+        events.append((event, payload))
+        emit(event, payload)
+
+    monkeypatch.setattr(env.backend, "emit", capture)
+    with pytest.raises(router.UnsupportedField) as exc:
+        await guild.create_text_channel("explicit", nsfw=True)
+
+    assert "nsfw" in exc.value.fields
+    assert set(env.backend.channels) == channel_ids
+    assert backend_guild.channel_ids == guild_channel_ids
+    assert events == []
+
+
+async def test_category_clone_discards_sdk_default_field(env):
+    guild = env.bot.get_guild(env.guild.id)
+    category = await guild.create_category("original")
+    cloned = await category.clone(name="copy")
+    await env.settle()
+
+    assert isinstance(cloned, discord.CategoryChannel)
+    assert env.bot.get_channel(cloned.id).name == "copy"
+    assert "nsfw" not in vars(env.backend.get_channel(cloned.id))
+    assert "nsfw" not in router.dispatch(env.backend, "GET", f"/channels/{cloned.id}")
+
+
+@pytest.mark.parametrize("value", [True, 0, None])
+async def test_category_create_rejects_nondefault_field_atomically(env, value):
+    channel_ids = set(env.backend.channels)
+    reserved_ids = set(env.backend._reserved_ids)
+    with pytest.raises(router.UnsupportedField) as exc:
+        router.dispatch(
+            env.backend,
+            "POST",
+            f"/guilds/{env.guild.id}/channels",
+            json={"name": "explicit", "type": ChannelType.CATEGORY, "nsfw": value},
+        )
+
+    assert exc.value.fields == ["nsfw"]
+    assert set(env.backend.channels) == channel_ids
+    assert env.backend._reserved_ids == reserved_ids
+
+
+async def test_create_role_colour_applies(env):
+    """Role create honours colour — Pycord sends the gradient ``colors``
+    object, so reading the legacy ``color`` key would silently drop it."""
+    guild = env.bot.get_guild(env.guild.id)
+    role = await guild.create_role(
+        name="Coloured",
+        colour=discord.Colour(0x00FF00),
+        hoist=True,
+        permissions=discord.Permissions(manage_messages=True),
+    )
+    await env.settle()
+
+    backend_role = env.backend.get_role(guild.id, role.id)
+    assert backend_role.color == 0x00FF00
+    assert backend_role.hoist is True
+    assert backend_role.permissions == discord.Permissions(manage_messages=True).value
+
+
+async def test_create_sticker_multipart_fields_apply(env):
+    """Sticker multipart metadata and image bytes reach the stored expression."""
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9doAAAAASUVORK5CYII="
+    )
+    guild = env.bot.get_guild(env.guild.id)
+    sticker = await guild.create_sticker(
+        name="wave",
+        description="a wave",
+        emoji="👋",
+        file=discord.File(io.BytesIO(png), filename="wave.png"),
+    )
+    await env.settle()
+
+    backend_sticker = env.backend.get_guild(guild.id).stickers[sticker.id]
+    assert backend_sticker.name == "wave"
+    assert backend_sticker.description == "a wave"
+    assert backend_sticker.tags == "WAVING_HAND_SIGN"
+    assert backend_sticker.format_type == 1
+    assert backend_sticker.content_type == "image/png"
+    assert backend_sticker.size == len(png)
+    assert backend_sticker.url is not None
+    assert env.backend.cdn.get(backend_sticker.url) == png
+
+
+# --- behaviour beyond loudness (loudness itself is swept by the fuzzer) -------
+# Per-route "an undeclared key raises" cases now live in test_field_honesty_fuzz.py
+# (bulk-array reorders, permission overwrite, bulk-ban, prune, voice-state and the
+# prune include_roles reject reason are all covered there). What remains here is
+# behaviour the fuzzer does not assert.
+
+
+async def test_prune_count_can_be_suppressed(env):
+    """compute_prune_count arrives as the string "false"; the count is then
+    omitted (returned as None) rather than always computed."""
+    suppressed = router.dispatch(
+        env.backend,
+        "POST",
+        f"/guilds/{env.guild.id}/prune",
+        json={"days": 7, "compute_prune_count": "false"},
+    )
+    assert suppressed["pruned"] is None
+    counted = router.dispatch(
+        env.backend,
+        "POST",
+        f"/guilds/{env.guild.id}/prune",
+        json={"days": 7, "compute_prune_count": "true"},
+    )
+    assert counted["pruned"] is not None
+
+
+# --- forum thread create: the branch the fuzzer's single-world probe misses ---
+# create_thread has two field contracts (text-channel vs forum); the fuzzer probes
+# one world, reaching the text-channel branch, so the forum branch's honesty is
+# pinned here directly.
+
+
+async def test_forum_thread_create_field_honesty(env):
+    """The forum branch of thread-create honours name/message/applied_tags and
+    fails loudly on anything else, rather than silently dropping it."""
+    forum = env.backend.create_channel(env.guild.id, "forum", type=ChannelType.FORUM)
+
+    with pytest.raises(router.UnsupportedField) as exc:
+        router.dispatch(
+            env.backend,
+            "POST",
+            f"/channels/{forum.id}/threads",
+            json={"name": "post", "message": {"content": "hi"}, "made_up_field": 1},
+        )
+    assert "made_up_field" in exc.value.fields
+
+    # The declared fields are accepted (no false rejection) and the starter message
+    # — itself vetted by bot_message — is created.
+    thread = router.dispatch(
+        env.backend,
+        "POST",
+        f"/channels/{forum.id}/threads",
+        json={"name": "post", "message": {"content": "hi"}, "applied_tags": []},
+    )
+    assert thread["message"]["content"] == "hi"

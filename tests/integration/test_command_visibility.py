@@ -1,0 +1,297 @@
+import asyncio
+import copy
+
+import discord
+import pytest
+
+import mockcord
+from mockcord.backend.command_access import command_access
+from mockcord.backend.models import Overwrite
+from mockcord.enums import AppCommandType
+from mockcord.http import router
+
+
+def _seed_denial(env, command, channel, user, reason):
+    command_id = int(command["id"])
+    env.backend.command_permissions.pop((env.guild.id, command_id), None)
+    command.pop("guild_id", None)
+    command.pop("contexts", None)
+    command["default_member_permissions"] = None
+
+    if reason == "scope":
+        other_guild = env.create_guild()
+        other_channel = other_guild.create_text_channel("elsewhere")
+        command["guild_id"] = str(env.guild.id)
+        return other_channel, other_guild.add_member(user.user)
+    if reason == "context":
+        command["contexts"] = [1]
+    elif reason == "use-application-commands":
+        channel._env.backend.set_overwrite(
+            channel.id,
+            Overwrite(
+                target_id=env.guild.id,
+                type=0,
+                allow=0,
+                deny=discord.Permissions(use_application_commands=True).value,
+            ),
+        )
+    elif reason == "channel-denied":
+        env.guild.set_command_permissions(int(command["id"]), {channel: False})
+    elif reason == "override-denied":
+        env.guild.set_command_permissions(int(command["id"]), {user: False})
+    elif reason == "default-member-permissions":
+        command["default_member_permissions"] = str(discord.Permissions(manage_guild=True).value)
+    return channel, user
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "scope",
+        "context",
+        "use-application-commands",
+        "channel-denied",
+        "override-denied",
+        "default-member-permissions",
+    ],
+)
+async def test_slash_and_autocomplete_refuse_invisible_commands(env, channel, alice, reason):
+    command = env.backend.find_command("tag", None)
+    assert command is not None
+    invoke_channel, actor = _seed_denial(env, command, channel, alice, reason)
+    access = command_access(env.backend, command, user_id=actor.id, channel_id=invoke_channel.id)
+    assert not access.allowed
+    assert access.reason == reason
+    interactions_before = len(env.backend.interactions)
+    dispatches_before = env.transcript().count("INTERACTION_CREATE")
+
+    with pytest.raises(mockcord.SetupError):
+        await actor.slash(invoke_channel, "tag", name="python")
+    with pytest.raises(mockcord.SetupError):
+        await actor.autocomplete(invoke_channel, "tag", "name", "py")
+    assert len(env.backend.interactions) == interactions_before
+    assert env.transcript().count("INTERACTION_CREATE") == dispatches_before
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "scope",
+        "context",
+        "use-application-commands",
+        "channel-denied",
+        "override-denied",
+        "default-member-permissions",
+    ],
+)
+async def test_context_menu_refuses_invisible_commands(env, channel, alice, reason):
+    command = env.backend.find_command("Report Member", env.guild.id, type=AppCommandType.USER)
+    assert command is not None
+    invoke_channel, actor = _seed_denial(env, command, channel, alice, reason)
+    target = invoke_channel.guild.add_member(env.create_user("target"))
+    access = command_access(env.backend, command, user_id=actor.id, channel_id=invoke_channel.id)
+    assert not access.allowed
+    assert access.reason == reason
+    interactions_before = len(env.backend.interactions)
+    dispatches_before = env.transcript().count("INTERACTION_CREATE")
+
+    with pytest.raises(mockcord.SetupError):
+        await actor.context_menu(invoke_channel, "Report Member", target)
+    assert len(env.backend.interactions) == interactions_before
+    assert env.transcript().count("INTERACTION_CREATE") == dispatches_before
+
+
+@pytest.mark.parametrize("scope", ["global", "guild"])
+@pytest.mark.parametrize("field_value", [True, 0, None])
+async def test_unmodeled_command_metadata_rejected_atomically(env, scope, field_value):
+    guild_id = None if scope == "global" else env.guild.id
+    path = (
+        f"/applications/{env.backend.application_id}/commands"
+        if guild_id is None
+        else f"/applications/{env.backend.application_id}/guilds/{guild_id}/commands"
+    )
+    env.backend.register_commands(guild_id, [{"name": "preserved"}])
+    previous = copy.deepcopy(env.backend.commands[guild_id])
+
+    with pytest.raises(router.UnsupportedField) as exc:
+        router.dispatch(
+            env.backend,
+            "PUT",
+            path,
+            json=[{"name": "new-before-marked"}, {"name": "marked", "nsfw": field_value}],
+        )
+
+    assert exc.value.fields == ["nsfw"]
+    assert env.backend.commands[guild_id] == previous
+
+
+async def test_nsfw_metadata_cannot_silently_allow_unmodeled_command_dispatch(env, channel, alice):
+    for name, kind in (("tag", AppCommandType.CHAT_INPUT), ("Report Member", AppCommandType.USER)):
+        command = env.backend.find_command(name, env.guild.id, type=kind)
+        assert command is not None
+        command["nsfw"] = True
+    interactions_before = set(env.backend.interactions)
+    for invoke in (
+        lambda: alice.slash(channel, "tag", name="python"),
+        lambda: alice.autocomplete(channel, "tag", "name", "py"),
+        lambda: alice.context_menu(channel, "Report Member", alice),
+    ):
+        with pytest.raises(NotImplementedError):
+            await invoke()
+    assert "tag" not in alice.available_commands(channel)
+    assert set(env.backend.interactions) == interactions_before
+
+
+async def test_guild_command_scope_reason_for_slash_and_autocomplete(env, channel, alice):
+    scoped = env.backend.register_commands(
+        env.guild.id,
+        [
+            {
+                "name": "scoped-probe",
+                "type": AppCommandType.CHAT_INPUT,
+                "options": [{"name": "query", "type": 3, "autocomplete": True}],
+            }
+        ],
+    )[0]
+    other_guild = env.create_guild()
+    other_channel = other_guild.create_text_channel("elsewhere")
+    actor = other_guild.add_member(alice.user)
+    access = command_access(env.backend, scoped, user_id=actor.id, channel_id=other_channel.id)
+    assert not access.allowed
+    assert access.reason == "scope"
+    interactions_before = len(env.backend.interactions)
+    dispatches_before = env.transcript().count("INTERACTION_CREATE")
+
+    with pytest.raises(mockcord.SetupError):
+        await actor.slash(other_channel, "scoped-probe", query="x")
+    with pytest.raises(mockcord.SetupError):
+        await actor.autocomplete(other_channel, "scoped-probe", "query", "x")
+    assert len(env.backend.interactions) == interactions_before
+    assert env.transcript().count("INTERACTION_CREATE") == dispatches_before
+    assert scoped["guild_id"] == str(env.guild.id)
+
+
+async def test_admin_bypasses_command_defaults_and_overrides(env, channel, alice):
+    admin_role = env.guild.create_role("Administrators", permissions=discord.Permissions(administrator=True))
+    admin = env.guild.add_member(env.create_user("admin"), roles=[admin_role])
+    command = env.backend.find_command("manage_settings", None)
+    assert command is not None
+    env.guild.set_command_permissions(int(command["id"]), {alice: False})
+
+    result = await admin.slash(channel, "manage_settings")
+    assert result.response.content == "Settings updated"
+
+
+async def test_available_commands_deduplicates_shadowed_names(env, channel, alice):
+    global_command = env.backend.register_commands(None, [{"name": "shadowed", "type": 1}])[0]
+    guild_command = env.backend.register_commands(env.guild.id, [{"name": "shadowed", "type": 1}])[0]
+    assert global_command["id"] != guild_command["id"]
+    assert alice.available_commands(channel).count("shadowed") == 1
+
+    user = env.create_user("command-picker")
+    assert user.available_commands().count("shadowed") == 1
+
+
+async def test_available_commands_respects_view_channel_permission(env, channel, alice):
+    member = env.bot.get_guild(env.guild.id).get_member(alice.id)
+    await env.bot.get_channel(channel.id).set_permissions(member, view_channel=False)
+
+    assert alice.available_commands(channel) == ()
+    with pytest.raises(mockcord.backend.errors.BackendError):
+        await alice.slash(channel, "tag", name="python")
+
+
+async def test_bot_dm_slash_visibility_and_context_payload(env):
+    user = env.create_user("dm-user")
+    payloads = []
+    emit = env.backend.emit
+
+    def capture(event, payload):
+        if event == "INTERACTION_CREATE":
+            payloads.append(payload)
+        emit(event, payload)
+
+    env.backend.emit = capture
+    result = await user.slash("dm_greeting")
+    assert result.ephemeral
+    assert result.response.content == "Hello from the bot"
+    assert payloads[-1]["context"] == 1
+    assert payloads[-1].get("guild_id") is None
+
+    with pytest.raises(mockcord.SetupError, match="reason: context"):
+        await user.slash("guild_greeting")
+
+
+async def test_dm_autocomplete_and_autocomplete_option_validation(env, alice, channel):
+    user = env.create_user("dm-user")
+    choices = await user.autocomplete("tag", "name", "py")
+    assert [choice["value"] for choice in choices] == ["python", "pytest"]
+
+    with pytest.raises(mockcord.SetupError, match="does not enable autocomplete"):
+        await alice.autocomplete(channel, "option-check", "label", "x", limit=1)
+
+
+async def test_unknown_autocomplete_option_has_option_error(env, channel, alice):
+    from mockcord.interactions import OptionError
+
+    with pytest.raises(OptionError) as exc:
+        await alice.autocomplete(channel, "tag", "missing", "py")
+    assert exc.value.code == "option-unknown"
+
+
+async def test_picker_option_types_choices_and_constraints(env, channel, alice):
+    target = env.guild.add_member(env.create_user("target"))
+    role = env.guild.create_role("Helpers")
+    result = await alice.slash(
+        channel,
+        "picker_options",
+        text="hello",
+        count=3,
+        ratio=0.5,
+        enabled=True,
+        user=target,
+        channel=channel,
+        role=role,
+        mentionable=target,
+        color="red",
+    )
+    assert result.response.content == "hello:3:0.5:True:target:general:Helpers:target:red"
+
+
+async def test_strict_sync_false_fallback_still_checks_visibility():
+    bot = discord.Bot(intents=discord.Intents.default())
+
+    @bot.slash_command(
+        description="unsynced but visible in guilds", contexts={discord.InteractionContextType.guild}
+    )
+    async def fallback(ctx):
+        await ctx.respond("fallback")
+
+    async with mockcord.run(bot, strict_sync=False) as env:
+        guild = env.create_guild()
+        channel = guild.create_text_channel("general")
+        member = guild.add_member(env.create_user("member"))
+        user = env.create_user("dm-user")
+
+        result = await member.slash(channel, "fallback")
+        assert result.response.content == "fallback"
+        with pytest.raises(mockcord.SetupError, match="reason: context"):
+            await user.slash("fallback")
+
+
+async def test_dm_slash_rejects_overlap_with_running_operation(env):
+    user = env.create_user("dm-user")
+    release = asyncio.Event()
+
+    async def hold(message: discord.Message) -> None:
+        if message.content == "hold":
+            await release.wait()
+
+    env.bot.add_listener(hold, "on_message")
+    first = asyncio.create_task(user.send_dm("hold"))
+    await asyncio.sleep(0)
+    with pytest.raises(mockcord.SetupError):
+        await user.slash("dm_greeting")
+    release.set()
+    await first
+    env.bot.remove_listener(hold, "on_message")

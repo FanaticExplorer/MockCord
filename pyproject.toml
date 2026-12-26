@@ -1,0 +1,108 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mock-cord"
+version = "0.1.0"
+description = "Offline Pycord bot testing with pytest. No network, token, or test server."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.11"
+authors = [{ name = "FanaticExplorer" }]
+keywords = ["discord", "pycord", "discord bot testing", "pytest", "bot testing", "integration testing", "discord simulator", "slash commands", "AI coding agents", "offline testing"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Software Development :: Testing :: Mocking",
+    "Typing :: Typed",
+]
+dependencies = [
+    "py-cord>=2.8.1,<2.9",
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "sortedcontainers>=2.4,<3",
+]
+
+[project.optional-dependencies]
+# pytest and pytest-asyncio are default dependencies. Keep the extra as an
+# empty alias so existing install commands and workflows do not break.
+pytest = []
+dev = [
+    "pytest-benchmark>=4",
+    "pytest-xdist>=3",
+    "coverage[toml]>=7.10",
+    "hypothesis>=6",
+    "ruff>=0.8",
+    "pyright>=1.1",
+    "pre-commit>=3",
+]
+docs = ["mkdocs-material>=9", "mkdocstrings[python]>=0.26", "zensical>=0.1.8,<0.2"]
+# Just the performance suite, for the dedicated CI benchmark job. pytest and
+# pytest-asyncio come from the project dependencies.
+bench = ["pytest-benchmark>=4"]
+
+[project.entry-points.pytest11]
+mockcord = "mockcord.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mockcord"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/.cache", "/.benchmarks"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+filterwarnings = [
+    "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:discord\\..*",
+    "ignore:'audioop' is deprecated and slated for removal in Python 3.13:DeprecationWarning:discord\\..*",
+    "ignore:colour is deprecated since version 2.7:DeprecationWarning",
+    "ignore:Role.colour is deprecated since version 2.7:DeprecationWarning",
+    "ignore:The configuration option \\\"asyncio_default_fixture_loop_scope\\\" is unset:pytest.PytestDeprecationWarning",
+]
+testpaths = ["tests", "tests_pycord"]
+# Make the sibling test-support modules (tests/conformance/_world.py,
+# benchmarks/_helpers.py) importable explicitly, rather than relying on pytest's
+# implicit rootdir sys.path insertion, which a stray __init__.py would silently
+# break. Entries resolve from the rootdir, so they hold for `pytest benchmarks` too.
+pythonpath = ["tests/conformance", "benchmarks"]
+
+[tool.coverage.run]
+source = ["mockcord"]
+branch = true
+patch = ["subprocess"]
+
+[tool.coverage.report]
+exclude_lines = ["pragma: no cover", "if TYPE_CHECKING:", "raise AssertionError"]
+# Ratchet: raise as coverage improves, never lower. Hit the 1.0 target of 95%.
+fail_under = 95
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ASYNC", "RUF"]
+ignore = [
+    "E501",  # line length is advisory; the formatter handles it
+]
+
+[tool.ruff.lint.per-file-ignores]
+    "tests/*" = ["B008"]  # Pycord decorators encourage call-in-default patterns
+
+[tool.pyright]
+include = ["src"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+reportPrivateUsage = false

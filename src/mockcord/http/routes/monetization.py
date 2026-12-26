@@ -1,0 +1,154 @@
+"""Application SKU and entitlement REST projections."""
+
+from __future__ import annotations
+
+from itertools import islice
+from typing import Any
+
+from ...backend import errors, serializers
+from ..router import RequestContext, route
+
+
+def _application(ctx: RequestContext) -> None:
+    if ctx.int_arg("application_id") != ctx.backend.application_id:
+        raise errors.BackendError(404, 10002, "Unknown Application")
+
+
+def _integer(value: Any, name: str) -> int:
+    try:
+        if isinstance(value, bool) or isinstance(value, float):
+            raise ValueError
+        return int(value)
+    except (ValueError, TypeError):
+        raise errors.invalid_form_body(f"{name} must be an integer") from None
+
+
+def _boolean(value: Any, name: str) -> bool:
+    if value in (True, 1, "true", "1"):
+        return True
+    if value in (False, 0, "false", "0"):
+        return False
+    raise errors.invalid_form_body(f"{name} must be a boolean")
+
+
+def _snowflake(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise errors.invalid_form_body(f"{name} must be a snowflake")
+    try:
+        if isinstance(value, float):
+            raise ValueError
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise errors.invalid_form_body(f"{name} must be a snowflake") from None
+    if not 0 < parsed < 1 << 64:
+        raise errors.invalid_form_body(f"{name} must be a snowflake")
+    return parsed
+
+
+@route("GET", "/applications/{application_id}/skus")
+def list_skus(ctx: RequestContext) -> Any:
+    _application(ctx)
+    return [serializers.sku_payload(sku) for sku in ctx.backend.skus.values()]
+
+
+@route("GET", "/applications/{application_id}/entitlements")
+def list_entitlements(ctx: RequestContext) -> Any:
+    _application(ctx)
+    params = ctx.params
+    limit = _integer(params.get("limit", 100), "limit")
+    if not 1 <= limit <= 100:
+        raise errors.invalid_form_body("limit must be between 1 and 100")
+    ids = {
+        key: _integer(params[key], key) for key in ("user_id", "guild_id", "before", "after") if key in params
+    }
+    if "before" in ids and "after" in ids:
+        raise errors.invalid_form_body("before and after are mutually exclusive")
+    sku_ids = None
+    if "sku_ids" in params:
+        sku_ids = {_integer(value, "sku_ids") for value in str(params["sku_ids"]).split(",")}
+    exclude_ended = _boolean(params.get("exclude_ended", False), "exclude_ended")
+    exclude_deleted = _boolean(params.get("exclude_deleted", True), "exclude_deleted")
+    now = ctx.backend.clock.now()
+    rows = (
+        entitlement
+        for entitlement in ctx.backend.iter_entitlements(
+            user_id=ids.get("user_id"),
+            guild_id=ids.get("guild_id"),
+            before=ids.get("before"),
+            after=ids.get("after"),
+            newest_first="after" not in ids,
+        )
+        if (sku_ids is None or entitlement.sku_id in sku_ids)
+        and (not exclude_deleted or not entitlement.deleted)
+        and (not exclude_ended or entitlement.ends_at is None or entitlement.ends_at > now)
+    )
+    rows = islice(rows, limit)
+    return [serializers.entitlement_payload(entitlement) for entitlement in rows]
+
+
+@route("GET", "/applications/{application_id}/entitlements/{entitlement_id}")
+def get_entitlement(ctx: RequestContext) -> Any:
+    _application(ctx)
+    return serializers.entitlement_payload(ctx.backend.get_entitlement(ctx.int_arg("entitlement_id")))
+
+
+@route("POST", "/applications/{application_id}/entitlements")
+def create_test_entitlement(ctx: RequestContext) -> Any:
+    _application(ctx)
+    body = ctx.fields("sku_id", "owner_id", "owner_type")
+    missing = {"sku_id", "owner_id", "owner_type"} - body.keys()
+    if missing:
+        raise errors.invalid_form_body(f"required fields: {', '.join(sorted(missing))}")
+    entitlement = ctx.backend.create_test_entitlement(
+        _integer(body["sku_id"], "sku_id"),
+        body["owner_id"],
+        body["owner_type"],
+    )
+    return serializers.entitlement_payload(entitlement)
+
+
+@route("DELETE", "/applications/{application_id}/entitlements/{entitlement_id}")
+def delete_test_entitlement(ctx: RequestContext) -> None:
+    _application(ctx)
+    ctx.fields()
+    ctx.backend.delete_test_entitlement(ctx.int_arg("entitlement_id"))
+
+
+@route("POST", "/applications/{application_id}/entitlements/{entitlement_id}/consume")
+def consume_entitlement(ctx: RequestContext) -> None:
+    _application(ctx)
+    ctx.fields()
+    ctx.backend.consume_entitlement(ctx.int_arg("entitlement_id"))
+
+
+@route("GET", "/skus/{sku_id}/subscriptions")
+def list_sku_subscriptions(ctx: RequestContext) -> Any:
+    sku = ctx.backend.get_sku(ctx.int_arg("sku_id"))
+    params = ctx.params
+    if "user_id" not in params:
+        raise errors.invalid_form_body("user_id is required for bot-authenticated queries")
+    user_id = _snowflake(params["user_id"], "user_id")
+    limit = _integer(params.get("limit", 50), "limit")
+    if not 1 <= limit <= 100:
+        raise errors.invalid_form_body("limit must be between 1 and 100")
+    before = _snowflake(params["before"], "before") if "before" in params else None
+    after = _snowflake(params["after"], "after") if "after" in params else None
+    if before is not None and after is not None:
+        raise errors.invalid_form_body("before and after are mutually exclusive")
+    rows = ctx.backend.select_subscriptions(sku.id, user_id, before=before, after=after, limit=limit)
+    return [serializers.subscription_payload(subscription) for subscription in rows]
+
+
+@route("GET", "/skus/{sku_id}/subscriptions/{subscription_id}")
+def get_sku_subscription(ctx: RequestContext) -> Any:
+    sku = ctx.backend.get_sku(ctx.int_arg("sku_id"))
+    if "user_id" not in ctx.params:
+        # Pycord detail helpers send no user_id. The recorded live
+        # bot-auth detail failure returned 400/10013 Unknown User; the OpenAPI
+        # spec describes user_id as required except for OAuth queries.
+        raise errors.BackendError(400, 10013, "Unknown User")
+    user_id = _snowflake(ctx.params["user_id"], "user_id")
+    subscription = ctx.backend.get_subscription(ctx.int_arg("subscription_id"))
+    if subscription.user_id != user_id or sku.id not in subscription.sku_ids:
+        raise errors.unknown_subscription()
+    return serializers.subscription_payload(subscription)

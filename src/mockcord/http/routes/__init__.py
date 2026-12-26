@@ -1,0 +1,43 @@
+"""Route handler modules. Importing this package registers every handler."""
+
+from . import (
+    application,
+    auditlogs,
+    automod,
+    channels,
+    commands,
+    expressions,
+    guilds,
+    integrations,
+    interactions,
+    invites,
+    messages,
+    monetization,
+    onboarding,
+    reactions,
+    scheduled_events,
+    soundboard,
+    stage_instances,
+    templates,
+)
+
+__all__ = (
+    "application",
+    "auditlogs",
+    "automod",
+    "channels",
+    "commands",
+    "expressions",
+    "guilds",
+    "integrations",
+    "interactions",
+    "invites",
+    "messages",
+    "monetization",
+    "onboarding",
+    "reactions",
+    "scheduled_events",
+    "soundboard",
+    "stage_instances",
+    "templates",
+)

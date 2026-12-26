@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+
+{% block extrahead %}
+  {{ super() }}
+  {% set social_title = page.meta.title if page and page.meta and page.meta.title else config.site_name %}
+  {% set social_description = page.meta.description if page and page.meta and page.meta.description else config.site_description %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="MockCord">
+  <meta property="og:title" content="{{ social_title }}">
+  <meta property="og:description" content="{{ social_description }}">
+  <meta property="og:url" content="{{ page.canonical_url }}">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="{{ social_title }}">
+  <meta name="twitter:description" content="{{ social_description }}">
+  <link rel="alternate" type="text/plain" href="{{ config.site_url }}llms.txt" title="MockCord documentation for AI agents">
+  {% if page.is_homepage or page.url == "" %}
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "MockCord",
+    "description": "An offline testing framework for Pycord bots. It runs a real bot against an in-memory Discord using pytest or an explicit async context manager.",
+    "license": "https://spdx.org/licenses/MIT.html",
+    "programmingLanguage": "Python",
+    "runtimePlatform": "Python 3.11 or newer"
+  }
+  </script>
+  {% endif %}
+{% endblock %}

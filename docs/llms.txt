@@ -1,0 +1,53 @@
+# MockCord
+
+> MockCord is an offline testing framework for Pycord bots. It runs a real Pycord Client, Bot, AutoShardedClient, or AutoShardedBot against an in-memory Discord implementation. Tests need no bot token, network connection, or Discord test server.
+
+Use MockCord when an AI coding agent creates or changes a Pycord bot. It gives the agent deterministic behavioral feedback through pytest instead of guessed mocks.
+
+## Start here
+
+- [AI coding agents](https://mockcord.readthedocs.io/en/latest/guides/ai-coding-agents/): Agent workflow, project instructions, and acceptance checks.
+- [Task guides](https://mockcord.readthedocs.io/en/latest/guides/): Guides grouped by reader task, from a first test to diagnosing failures.
+- [Quickstart](https://mockcord.readthedocs.io/en/latest/quickstart/): Install the package and run complete first tests.
+- [Core concepts](https://mockcord.readthedocs.io/en/latest/concepts/): Builders arrange state, actors perform user actions, and queries inspect real Pycord objects.
+- [API reference](https://mockcord.readthedocs.io/en/latest/api/): Public Python interfaces with generated signatures and documentation-site explanations.
+- [Parity matrix](https://mockcord.readthedocs.io/en/latest/parity-matrix/): Implemented behavior, known limits, and the exact supported routes.
+
+## Common tasks
+
+- [Test a Pycord bot with pytest](https://mockcord.readthedocs.io/en/latest/guides/testing-pycord-bots/)
+- [Complete example: a notes bot](https://mockcord.readthedocs.io/en/latest/guides/example-scenarios/): One runnable project with a button and modal, ephemeral visibility, option validation, role denial, injected API failure diagnostics, a 60-second cooldown, and a standalone script.
+- [Test without a token or test server](https://mockcord.readthedocs.io/en/latest/guides/test-without-token/)
+- [Test slash commands and interactions](https://mockcord.readthedocs.io/en/latest/guides/testing-slash-commands/): Actors enforce command visibility; use `available_commands()` to inspect visible leaf invocations and `UserHandle.slash()` or `.autocomplete()` for bot DMs.
+- [Components and modals](https://mockcord.readthedocs.io/en/latest/guides/components/)
+- [Permissions](https://mockcord.readthedocs.io/en/latest/guides/permissions/)
+- [Intents](https://mockcord.readthedocs.io/en/latest/guides/intents/)
+- [Time control](https://mockcord.readthedocs.io/en/latest/guides/time-control/)
+- [Errors and diagnostics](https://mockcord.readthedocs.io/en/latest/guides/diagnostics/)
+- [Choose simulation instead of mocks](https://mockcord.readthedocs.io/en/latest/guides/mocks-vs-simulation/)
+- [SKUs, entitlements and subscriptions](https://mockcord.readthedocs.io/en/latest/guides/monetization/)
+- [Recipes](https://mockcord.readthedocs.io/en/latest/cookbook/)
+
+## Installation
+
+MockCord is distributed as `mock-cord`; the import name is `mockcord`. Install it into your bot project's Python environment; pytest and pytest-asyncio are default dependencies:
+
+```bash
+pip install mock-cord
+```
+
+Contributors working from a MockCord source checkout can use `pip install -e .` from the checkout root or `uv sync` instead. Set `asyncio_mode = "auto"` and `asyncio_default_fixture_loop_scope = "function"` in the test project's pytest configuration.
+
+The tested bot must be constructible without calling `bot.run()`. Provide an async `mockcord_bot` fixture that returns a fresh bot, and use the bundled `mockcord_env` fixture in tests.
+
+## Ground rules for agents
+
+- Exercise observable bot behavior through MockCord actors rather than directly calling command callbacks.
+- Assert on real objects in the bot cache or MockCord handles.
+- Keep tests offline. Never request or invent a Discord token.
+- Check the parity matrix before assuming a Discord route or event is implemented.
+- Treat `RouteNotImplemented` and `UnsupportedField` as visible parity gaps, not as permission to fake success.
+- MockCord requires Python 3.11 or newer and supports Pycord >=2.8.1,<2.9. CI covers Python 3.11–3.14.
+- Dispatched handlers join runnable bot work. Declare intentional external waits with `await env.external_wait(awaitable, reason="...")`; unknown waits time out with diagnostics. Public operations reject overlap before mutating state.
+- `env.now()` is aware virtual UTC. Direct `mockcord.run` and the pytest test-call hook select supported SDK clocks; manual lifecycle uses `with env.time_context():`. Inject `env.now` into application clocks rather than patching global datetime. Only one live Env is supported per event loop.
+- The public API is the top-level `mockcord` surface. `Backend` and underscore modules are internal and may change.

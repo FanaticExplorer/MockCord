@@ -1,0 +1,601 @@
+"""Channel routes: fetch/edit/delete, typing, overwrites, threads, webhooks."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ...backend import errors, serializers
+from ...backend.access import channel_accessible
+from ...backend.models import Overwrite, Webhook
+from ...backend.permissions import flag
+from ...enums import AuditLogAction, ChannelType, OverwriteType
+from .._access import require_text_access
+from .._helpers import message_response, prepare_bot_message
+from ..router import RequestContext, UnsupportedField, route
+
+
+def _reject_nsfw(ctx: RequestContext) -> None:
+    body = ctx.body()
+    if body.get("nsfw") is False:
+        ctx.json = {key: value for key, value in body.items() if key != "nsfw"}
+        return
+    if "nsfw" in body and body["nsfw"] is not False:
+        raise UnsupportedField(ctx.method, ctx.path, ["nsfw"], note="NSFW channels are not supported.")
+
+
+def validate_channel_fields(body: dict[str, Any], channel_type: int) -> None:
+    """Validate captured channel limits before allocating or mutating state."""
+    failures: dict[str, Any] = {}
+    for field, maximum in (("name", 100), ("topic", 4096 if channel_type == ChannelType.FORUM else 1024)):
+        value = body.get(field)
+        if isinstance(value, str) and len(value) > maximum:
+            failures[field] = {
+                "_errors": [
+                    {"code": "BASE_TYPE_MAX_LENGTH", "message": f"Must be {maximum} or fewer in length."}
+                ]
+            }
+    slowmode = body.get("rate_limit_per_user")
+    if slowmode is not None:
+        if slowmode < 0:
+            failures["rate_limit_per_user"] = {
+                "_errors": [
+                    {
+                        "code": "NUMBER_TYPE_MIN",
+                        "message": "int value should be greater than or equal to 0.",
+                    }
+                ]
+            }
+        elif slowmode > 21600:
+            failures["rate_limit_per_user"] = {
+                "_errors": [
+                    {
+                        "code": "NUMBER_TYPE_MAX",
+                        "message": "int value should be less than or equal to 21600.",
+                    }
+                ]
+            }
+    if failures:
+        raise errors.invalid_form_body(errors=failures)
+
+
+def _require_channel_management(ctx: RequestContext, *, editing: bool = False) -> Any:
+    channel = ctx.require_channel_permissions(ctx.int_arg("channel_id"))
+    if not channel.is_thread:
+        ctx.require_channel_permissions(channel.id, "manage_channels")
+        return channel
+    if not editing:
+        ctx.require_channel_permissions(channel.id, "manage_threads")
+        return channel
+    backend = ctx.backend
+    body = ctx.body() if editing else {}
+    if editing:
+        ctx.require_channel_permissions(channel.id, "send_messages_in_threads", denied_code=50001)
+        meta = channel.thread_metadata
+        if meta and meta.locked and body.get("archived") is False:
+            assert channel.guild_id is not None
+            permissions = backend.compute_permissions(channel.guild_id, backend.bot_user.id, channel.id)
+            if not permissions & flag("manage_threads"):
+                raise errors.BackendError(
+                    403, 160005, "A locked thread can only be unarchived by a moderator"
+                )
+    # Unarchiving an unlocked thread is available to members who can send.
+    unarchiving = editing and set(body) <= {"archived"} and body.get("archived") is False
+    if channel.owner_id != backend.bot_user.id and not unarchiving:
+        ctx.require_channel_permissions(channel.id, "manage_threads", denied_code=50001)
+    return channel
+
+
+@route("GET", "/channels/{channel_id}")
+def get_channel(ctx: RequestContext) -> Any:
+    channel = ctx.require_channel_permissions(ctx.int_arg("channel_id"))
+    return dict(serializers.channel_payload(ctx.backend, channel))
+
+
+@route("PATCH", "/channels/{channel_id}")
+def edit_channel(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    channel = _require_channel_management(ctx, editing=True)
+    body = ctx.body()
+    _reject_nsfw(ctx)
+    if "flags" in body and channel.is_thread:
+        changed = int(body["flags"]) ^ channel.flags
+        if changed & ~2:
+            raise UnsupportedField(
+                ctx.method, ctx.path, ["flags"], note="Only forum thread pinning is supported."
+            )
+        parent = backend.channels.get(channel.parent_id)
+        if parent is None or parent.type != ChannelType.FORUM:
+            raise UnsupportedField(
+                ctx.method, ctx.path, ["flags"], note="Pinning is only supported on forum threads."
+            )
+        ctx.require_channel_permissions(channel.id, "manage_threads")
+    validate_channel_fields(body, channel.type)
+    # Scalar fields mapped 1:1 onto the Channel model. Voice fields only reach
+    # this handler for voice/stage channels (Pycord omits them otherwise).
+    # parent_id arrives only when position is absent: Pycord routes any edit
+    # carrying a position through the bulk-move endpoint instead (an honest
+    # route-level gap), so position never reaches this per-channel handler.
+    editable = (
+        "name",
+        "topic",
+        "rate_limit_per_user",
+        "available_tags",
+        "bitrate",
+        "user_limit",
+        "rtc_region",
+        "parent_id",
+        "flags",
+    )
+    # Keys this handler honours but applies itself (not via the scalar `changes`).
+    ignore = ("permission_overwrites",)
+    if channel.is_thread:
+        ignore += ("archived", "locked", "auto_archive_duration", "invitable", "applied_tags")
+    changes = ctx.fields(*editable, ignore=ignore, reject={"nsfw": "NSFW channels are not supported."})
+    # Discord treats an empty thread rename as retaining the current name.
+    if channel.is_thread and changes.get("name") == "":
+        changes.pop("name")
+    if changes.get("parent_id") is not None:
+        changes["parent_id"] = int(changes["parent_id"])
+    thread_metadata: dict[str, Any] | None = None
+    if channel.is_thread:
+        thread_metadata = {
+            key: body[key]
+            for key in ("archived", "locked", "auto_archive_duration", "invitable")
+            if key in body
+        }
+        if "applied_tags" in body:
+            changes["applied_tags"] = [int(t) for t in body["applied_tags"]]
+    if "available_tags" in changes:
+        # Discord assigns an id to each newly created forum tag. Pycord's
+        # ForumTag.to_dict omits ``id`` for unsaved tags, so a missing/falsy id
+        # means "new" — mint a snowflake. Ids are normalised to str like every
+        # other snowflake in the payloads.
+        changes["available_tags"] = [
+            {**tag, "id": str(tag.get("id") or backend.snowflake())} for tag in changes["available_tags"]
+        ]
+    overwrites = None
+    if "permission_overwrites" in body:
+        overwrites = [
+            Overwrite(
+                target_id=int(o["id"]),
+                type=OverwriteType(int(o["type"])),
+                allow=int(o.get("allow", 0)),
+                deny=int(o.get("deny", 0)),
+            )
+            for o in body["permission_overwrites"]
+        ]
+    old = {key: getattr(channel, key) for key in changes}
+    channel = backend.edit_channel(
+        channel.id, changes, overwrites=overwrites, thread_metadata=thread_metadata
+    )
+    if channel.guild_id is not None:
+        audit_changes = [
+            {"key": key, "old_value": old[key], "new_value": getattr(channel, key)}
+            for key in changes
+            if old[key] != getattr(channel, key)
+        ]
+        if audit_changes:
+            backend.record_audit_log(
+                channel.guild_id,
+                AuditLogAction.CHANNEL_UPDATE,
+                target_id=channel.id,
+                changes=audit_changes,
+                reason=ctx.reason,
+            )
+    return dict(serializers.channel_payload(backend, channel))
+
+
+@route("PATCH", "/guilds/{guild_id}/channels")
+def bulk_update_channels(ctx: RequestContext) -> Any:
+    # Pycord's bulk-move endpoint: the body is a JSON list of
+    # {id, position, parent_id?} updates, so it rides on ctx.json as an array.
+    # ``lock_permissions`` is accepted and discarded (overwrites are unchanged);
+    # any other per-item key fails loudly via list_fields, like every create.
+    guild_id = ctx.int_arg("guild_id")
+    ctx.require_guild_permissions(guild_id, "manage_channels")
+    updates = ctx.list_fields("id", "position", "parent_id", ignore=("lock_permissions",))
+    ctx.backend.reorder_channels(guild_id, updates)
+
+
+@route("PUT", "/channels/{channel_id}/voice-status")
+def set_voice_channel_status(ctx: RequestContext) -> None:
+    backend = ctx.backend
+    channel = backend.get_channel(ctx.int_arg("channel_id"))
+    if channel.type != ChannelType.VOICE or channel.guild_id is None:
+        raise errors.cannot_execute_on_channel_type()
+    guild_id = channel.guild_id
+    bot_id = backend.bot_user.id
+    voice_state = backend.get_guild(guild_id).voice_states.get(bot_id)
+    connected = voice_state is not None and voice_state.channel_id == channel.id
+    if connected:
+        # Connected users do not need CONNECT or MANAGE_CHANNELS; they still
+        # need SET_VOICE_CHANNEL_STATUS, and the connection makes the channel
+        # viewable even without VIEW_CHANNEL.
+        backend.require_permissions(
+            guild_id,
+            bot_id,
+            channel.id,
+            "set_voice_channel_status",
+            require_channel_access=False,
+        )
+    else:
+        ctx.require_channel_permissions(channel.id, "connect", denied_code=50001)
+        ctx.require_channel_permissions(channel.id, "set_voice_channel_status", "manage_channels")
+
+    body = ctx.fields("status")
+    if "status" not in body:
+        raise errors.invalid_form_body("status: This field is required")
+    status = body["status"]
+    if status is not None and not isinstance(status, str):
+        raise errors.invalid_form_body("status must be a string or null")
+    if status is not None and len(status) > 500:
+        raise errors.invalid_form_body(
+            errors={
+                "status": {
+                    "_errors": [
+                        {"code": "BASE_TYPE_MAX_LENGTH", "message": "Must be 500 or fewer in length."}
+                    ]
+                }
+            }
+        )
+
+    backend.set_voice_channel_status(channel.id, status)
+    action = (
+        AuditLogAction.VOICE_CHANNEL_STATUS_CREATE
+        if status is not None
+        else AuditLogAction.VOICE_CHANNEL_STATUS_DELETE
+    )
+    options = {"channel_id": str(channel.id)}
+    if status is not None:
+        options["status"] = status
+    backend.record_audit_log(
+        guild_id,
+        action,
+        target_id=channel.id,
+        options=options,
+        reason=ctx.reason,
+    )
+
+
+@route("DELETE", "/channels/{channel_id}")
+def delete_channel(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    channel = _require_channel_management(ctx)
+    payload = dict(serializers.channel_payload(backend, channel))
+    guild_id, channel_id, name = channel.guild_id, channel.id, channel.name
+    backend.delete_channel(channel.id)
+    if guild_id is not None:
+        backend.record_audit_log(
+            guild_id,
+            AuditLogAction.CHANNEL_DELETE,
+            target_id=channel_id,
+            changes=[{"key": "name", "old_value": name}],
+            reason=ctx.reason,
+        )
+    return payload
+
+
+@route("PUT", "/channels/{channel_id}/permissions/{target_id}")
+def edit_overwrite(ctx: RequestContext) -> Any:
+    channel = ctx.require_channel_permissions(ctx.int_arg("channel_id"), "manage_roles")
+    # Pycord echoes the target id in the body; it is redundant with the URL
+    # path param, so accept-and-ignore it rather than rejecting the call.
+    body = ctx.fields("type", "allow", "deny", ignore=("id",))
+    ctx.backend.set_overwrite(
+        channel.id,
+        Overwrite(
+            target_id=ctx.int_arg("target_id"),
+            type=OverwriteType(int(body["type"])),
+            allow=int(body.get("allow", 0)),
+            deny=int(body.get("deny", 0)),
+        ),
+    )
+
+
+@route("DELETE", "/channels/{channel_id}/permissions/{target_id}")
+def delete_overwrite(ctx: RequestContext) -> Any:
+    channel = ctx.require_channel_permissions(ctx.int_arg("channel_id"), "manage_roles")
+    ctx.backend.delete_overwrite(channel.id, ctx.int_arg("target_id"))
+
+
+@route("POST", "/channels/{channel_id}/typing")
+def typing(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    channel = require_text_access(ctx, ctx.int_arg("channel_id"))
+    ctx.require_channel_permissions(
+        channel.id, "send_messages_in_threads" if channel.is_thread else "send_messages"
+    )
+    payload: dict[str, Any] = {
+        "channel_id": str(channel.id),
+        "user_id": str(backend.bot_user.id),
+        "timestamp": 0,
+    }
+    if channel.guild_id is not None:
+        payload["guild_id"] = str(channel.guild_id)
+    backend.emit("TYPING_START", payload)
+
+
+@route("POST", "/channels/{channel_id}/threads")
+def create_thread(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    channel = require_text_access(ctx, ctx.int_arg("channel_id"))
+    _reject_nsfw(ctx)
+    validate_channel_fields(ctx.body(), ChannelType.PUBLIC_THREAD)
+    if channel.type == ChannelType.FORUM:
+        # A forum post is gated on send_messages in its parent.
+        ctx.require_channel_permissions(channel.id, "send_messages", denied_code=50001)
+        body = ctx.fields(
+            "name",
+            "message",
+            "applied_tags",
+            "auto_archive_duration",
+            "rate_limit_per_user",
+            # Pycord sends its default `invitable=True` even for public forum
+            # threads, where private-thread joinability does not apply.
+            ignore=("type", "invitable"),
+            reject={"nsfw": "NSFW channels are not supported."},
+        )
+        return _create_forum_post(ctx, channel.id, body)
+    # Private-thread joinability is currently unmodelled.
+    permission = (
+        "create_private_threads"
+        if int(ctx.body().get("type", 11)) == ChannelType.PRIVATE_THREAD
+        else "create_public_threads"
+    )
+    ctx.require_channel_permissions(channel.id, permission)
+    body = ctx.fields(
+        "name",
+        "type",
+        "auto_archive_duration",
+        "rate_limit_per_user",
+        ignore=("invitable",),
+        reject={"nsfw": "NSFW channels are not supported."},
+    )
+    thread = backend.create_thread(
+        channel.id,
+        body["name"],
+        backend.bot_user.id,
+        type=int(body.get("type", 11)),
+        auto_archive_duration=int(body.get("auto_archive_duration", 1440)),
+        rate_limit_per_user=int(body.get("rate_limit_per_user") or 0),
+    )
+    return dict(serializers.thread_payload(backend, thread))
+
+
+def _create_forum_post(ctx: RequestContext, forum_id: int, body: dict[str, Any]) -> dict[str, Any]:
+    """A forum post is a public thread plus its mandatory starter message.
+
+    Pycord's ``ForumChannel.create_thread`` posts here with the message
+    nested under ``message`` and the chosen tags under ``applied_tags``; the
+    response carries the thread fields with the starter ``message`` embedded.
+    """
+    backend = ctx.backend
+    starter, upload_data = prepare_bot_message(ctx, forum_id, body=body.get("message") or {})
+    thread, message = backend.create_forum_post(
+        forum_id,
+        body["name"],
+        starter,
+        auto_archive_duration=int(body.get("auto_archive_duration") or 4320),
+        applied_tags=[int(tag) for tag in body.get("applied_tags") or []],
+        rate_limit_per_user=int(body.get("rate_limit_per_user") or 0),
+        uploads=[
+            (file.filename, data, file.description) for file, data in zip(ctx.files, upload_data, strict=True)
+        ],
+        broadcast=not starter.is_ephemeral,
+    )
+    payload = dict(serializers.thread_payload(backend, thread))
+    payload["message"] = message_response(ctx, message)
+    return payload
+
+
+@route("POST", "/channels/{channel_id}/messages/{message_id}/threads")
+def create_thread_from_message(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    channel = require_text_access(ctx, ctx.int_arg("channel_id"))
+    _reject_nsfw(ctx)
+    ctx.require_channel_permissions(channel.id, "create_public_threads")
+    validate_channel_fields(ctx.body(), ChannelType.PUBLIC_THREAD)
+    message = ctx.require_message(channel.id, ctx.int_arg("message_id"), "read_message_history")
+    body = ctx.fields(
+        "name",
+        "auto_archive_duration",
+        "rate_limit_per_user",
+        reject={"nsfw": "NSFW channels are not supported."},
+    )
+    thread = backend.create_thread(
+        channel.id,
+        body["name"],
+        backend.bot_user.id,
+        message_id=message.id,
+        auto_archive_duration=int(body.get("auto_archive_duration", 1440)),
+        rate_limit_per_user=int(body.get("rate_limit_per_user") or 0),
+    )
+    return dict(serializers.thread_payload(backend, thread))
+
+
+@route("PUT", "/channels/{channel_id}/thread-members/@me")
+def join_thread(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    ctx.require_channel_permissions(ctx.int_arg("channel_id"))
+    backend.add_thread_member(ctx.int_arg("channel_id"), backend.bot_user.id)
+
+
+@route("DELETE", "/channels/{channel_id}/thread-members/@me")
+def leave_thread(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    backend.remove_thread_member(ctx.int_arg("channel_id"), backend.bot_user.id)
+
+
+@route("PUT", "/channels/{channel_id}/thread-members/{user_id}")
+def add_thread_member(ctx: RequestContext) -> Any:
+    ctx.require_channel_permissions(ctx.int_arg("channel_id"), "send_messages_in_threads")
+    ctx.backend.add_thread_member(ctx.int_arg("channel_id"), ctx.int_arg("user_id"))
+
+
+@route("DELETE", "/channels/{channel_id}/thread-members/{user_id}")
+def remove_thread_member(ctx: RequestContext) -> Any:
+    ctx.require_channel_permissions(ctx.int_arg("channel_id"), "manage_threads")
+    ctx.backend.remove_thread_member(ctx.int_arg("channel_id"), ctx.int_arg("user_id"))
+
+
+@route("GET", "/channels/{channel_id}/thread-members")
+def list_thread_members(ctx: RequestContext) -> Any:
+    ctx.require_channel_permissions(ctx.int_arg("channel_id"))
+    thread = ctx.backend.get_thread(ctx.int_arg("channel_id"))
+    return [serializers.thread_member_payload(thread, uid) for uid in thread.thread_members]
+
+
+@route("GET", "/channels/{channel_id}/thread-members/{user_id}")
+def get_thread_member(ctx: RequestContext) -> Any:
+    ctx.require_channel_permissions(ctx.int_arg("channel_id"))
+    thread = ctx.backend.get_thread(ctx.int_arg("channel_id"))
+    user_id = ctx.int_arg("user_id")
+    if user_id not in thread.thread_members:
+        raise errors.unknown_member()
+    return serializers.thread_member_payload(thread, user_id)
+
+
+def _archived_threads(ctx: RequestContext, *, private: bool, joined_only: bool = False) -> dict[str, Any]:
+    backend = ctx.backend
+    parent = ctx.require_channel_permissions(ctx.int_arg("channel_id"), "read_message_history")
+    if private and not joined_only:
+        ctx.require_channel_permissions(parent.id, "manage_threads")
+    threads = backend.archived_threads(ctx.int_arg("channel_id"), private=private)
+    if joined_only:
+        threads = [t for t in threads if backend.bot_user.id in t.thread_members]
+    threads = [t for t in threads if channel_accessible(backend, t.id, backend.bot_user.id)]
+    return serializers.thread_list_payload(backend, threads, has_more=False)
+
+
+@route("GET", "/channels/{channel_id}/threads/archived/public")
+def archived_public_threads(ctx: RequestContext) -> Any:
+    return _archived_threads(ctx, private=False)
+
+
+@route("GET", "/channels/{channel_id}/threads/archived/private")
+def archived_private_threads(ctx: RequestContext) -> Any:
+    return _archived_threads(ctx, private=True)
+
+
+@route("GET", "/channels/{channel_id}/users/@me/threads/archived/private")
+def joined_archived_private_threads(ctx: RequestContext) -> Any:
+    # The `@me` variant is scoped to the private archived threads the bot joined.
+    return _archived_threads(ctx, private=True, joined_only=True)
+
+
+@route("POST", "/channels/{channel_id}/followers")
+def follow_channel(ctx: RequestContext) -> Any:
+    # TextChannel.follow(): a news channel is followed into a destination, where
+    # Discord creates a forwarding webhook. Pycord already guards that the
+    # source is a news channel client-side; we mirror the server check, then mint
+    # the destination webhook (manage_webhooks is required there).
+    backend = ctx.backend
+    source = ctx.require_channel_permissions(ctx.int_arg("channel_id"))
+    if source.type != ChannelType.NEWS:
+        raise errors.cannot_execute_on_channel_type()
+    body = ctx.fields("webhook_channel_id")
+    webhook_channel_id = body.get("webhook_channel_id")
+    if webhook_channel_id is None:
+        # Pycord always sends it; a direct/hand-rolled call that omits it gets
+        # Discord's real 400 rather than a bare KeyError surfacing as a 500.
+        raise errors.invalid_form_body("webhook_channel_id: This field is required")
+    destination = ctx.require_channel_permissions(int(webhook_channel_id), "manage_webhooks")
+    webhook = backend.create_webhook(destination.id, source.name or "Webhook", backend.bot_user.id)
+    return {"channel_id": str(source.id), "webhook_id": str(webhook.id)}
+
+
+@route("POST", "/channels/{channel_id}/webhooks")
+def create_webhook(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    channel = ctx.require_channel_permissions(ctx.int_arg("channel_id"), "manage_webhooks")
+    # avatar (CDN image) is accepted and discarded.
+    body = ctx.fields("name", ignore=("avatar",))
+    webhook = backend.create_webhook(channel.id, body.get("name") or "Webhook", backend.bot_user.id)
+    return serializers.webhook_payload(backend, webhook)
+
+
+@route("GET", "/channels/{channel_id}/webhooks")
+def get_channel_webhooks(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    channel_id = ctx.int_arg("channel_id")
+    ctx.require_channel_permissions(channel_id, "manage_webhooks")
+    return [
+        serializers.webhook_payload(backend, w)
+        for w in backend.webhooks.values()
+        if w.channel_id == channel_id
+    ]
+
+
+@route("GET", "/guilds/{guild_id}/webhooks")
+def get_guild_webhooks(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    guild_id = ctx.int_arg("guild_id")
+    backend.get_guild(guild_id)
+    ctx.require_guild_permissions(guild_id, "manage_webhooks")
+    return [
+        serializers.webhook_payload(backend, w) for w in backend.webhooks.values() if w.guild_id == guild_id
+    ]
+
+
+def _require_token(webhook: Webhook, token: str) -> None:
+    """Token-scoped webhook ops authenticate by token, not bot permissions."""
+    if webhook.token != token:
+        raise errors.unknown_webhook()
+
+
+@route("GET", "/webhooks/{webhook_id}")
+def get_webhook(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    webhook = backend.get_webhook(ctx.int_arg("webhook_id"))
+    ctx.require_channel_permissions(webhook.channel_id, "manage_webhooks")
+    return serializers.webhook_payload(backend, webhook)
+
+
+@route("GET", "/webhooks/{webhook_id}/{token}")
+def get_webhook_with_token(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    webhook = backend.get_webhook(ctx.int_arg("webhook_id"))
+    _require_token(webhook, ctx.args["token"])
+    return serializers.webhook_payload(backend, webhook, include_token=False)
+
+
+@route("PATCH", "/webhooks/{webhook_id}")
+def edit_webhook(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    webhook = backend.get_webhook(ctx.int_arg("webhook_id"))
+    ctx.require_channel_permissions(webhook.channel_id, "manage_webhooks")
+    changes = ctx.fields("name", "channel_id")
+    if "channel_id" in changes:
+        destination = ctx.require_channel_permissions(int(changes["channel_id"]), "manage_webhooks")
+        if destination.guild_id != webhook.guild_id:
+            raise errors.missing_access()
+    return serializers.webhook_payload(backend, backend.edit_webhook(webhook.id, changes))
+
+
+@route("PATCH", "/webhooks/{webhook_id}/{token}")
+def edit_webhook_with_token(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    webhook = backend.get_webhook(ctx.int_arg("webhook_id"))
+    _require_token(webhook, ctx.args["token"])
+    # A token cannot move the webhook between channels, so channel_id is accepted
+    # and ignored rather than honoured.
+    changes = ctx.fields("name", ignore=("channel_id",))
+    return serializers.webhook_payload(
+        backend, backend.edit_webhook(webhook.id, changes), include_token=False
+    )
+
+
+@route("DELETE", "/webhooks/{webhook_id}")
+def delete_webhook(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    webhook = backend.get_webhook(ctx.int_arg("webhook_id"))
+    ctx.require_channel_permissions(webhook.channel_id, "manage_webhooks")
+    backend.delete_webhook(webhook.id)
+
+
+@route("DELETE", "/webhooks/{webhook_id}/{token}")
+def delete_webhook_with_token(ctx: RequestContext) -> Any:
+    backend = ctx.backend
+    webhook = backend.get_webhook(ctx.int_arg("webhook_id"))
+    _require_token(webhook, ctx.args["token"])
+    backend.delete_webhook(webhook.id)
