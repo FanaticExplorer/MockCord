@@ -131,7 +131,7 @@ async def test_future_entitlement(mockcord_env):
     assert mockcord_env.now() == datetime(2030, 4, 5, tzinfo=UTC)
 ```
 
-The marker applies to `mockcord_env`. For a shared override, write a wrapper fixture using `mockcord.run`:
+The marker applies to `mockcord_env`. For a shared override, write a wrapper fixture using `mockcord.run`. This pattern requires pytest-asyncio 0.25 or newer to preserve the fixture's context across `yield`:
 
 ```python
 import pytest_asyncio
@@ -235,7 +235,7 @@ async def world(create_bot):
         await env.shutdown()
 ```
 
-Custom async fixtures should use manual `start()`/`shutdown()` rather than holding a `mockcord.run` context manager token across `yield`, because some pytest-asyncio versions resume the fixture in another context.
+With pytest-asyncio 0.24, custom async fixtures should use manual `start()`/`shutdown()` rather than holding a `mockcord.run` context manager across `yield`: that version resumes the fixture in a different context. The wrapper fixture shown above works with pytest-asyncio 0.25 and newer.
 
 ## Next
 

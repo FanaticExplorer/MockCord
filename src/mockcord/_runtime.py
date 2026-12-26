@@ -552,7 +552,11 @@ async def _attach_bot(self: Env, bot: discord.Client) -> None:
     def tracking_create_task(coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
         scope = _BOT_SCOPE.get()
         context = kwargs.get("context")
-        if context is not None:
+        # Preserve an explicit Context when no ownership change is needed.
+        # ContextVar tokens can only be reset in the exact Context that set
+        # them, including across pytest-asyncio fixture setup and teardown.
+        desired_scope = scope if scope is not None and scope[0] is self else None
+        if context is not None and context.get(_BOT_SCOPE) != desired_scope:
             kwargs["context"] = self._context_for_scope(context, scope)
         label = (
             _sdk_internals.task_label(coro)

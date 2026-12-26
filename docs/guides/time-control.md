@@ -104,6 +104,22 @@ At the Discord epoch, allocation skips ID zero. A shard request requiring a time
 
 Settlement joins runnable work before and after each timer step. Deadline timers behind recognized waits, such as `wait_for` timeouts, View and Modal expiry, `ext.tasks` loop intervals, and wake-up timers scheduled inside `external_wait`, never fire on the real clock. Drive them with `advance_time()` or the awaited input. A far-future sleep is recognized only when its live loop timer resolves the awaited future.
 
+An ordinary bot-owned `asyncio.sleep(1)` can run on its real-time fallback while an actor call or `settle()` joins bot work. The fallback advances virtual time to the timer's deadline, so the actor call may return after the delayed action has already run. An assertion that the action has not happened yet can therefore fail before the test calls `advance_time()`.
+
+For a deterministic check of the action's before/after state, replace just the application's sleep in the test with a gate and declare the wait using `external_wait`. Release the gate and call `settle()` to finish the action. This checks the action's sequencing without testing timer expiry:
+
+```python
+gate = asyncio.Event()
+
+async def controlled_sleep(delay):
+    await env.external_wait(gate.wait(), reason="controlled cleanup delay")
+
+# Patch the application's sleep seam to controlled_sleep before triggering the action.
+# After checking the pre-action state:
+gate.set()
+await env.settle()
+```
+
 ## Timeout and recovery
 
 A timed-out advance keeps the transitions it already committed. Its exception notes carry the requested target and the UTC instant that was reached. Free the blocked work and advance only the remainder; do not repeat the full duration or replay the original action. A real-timer coordinator's pending timeout stays queued until a public settlement receives it. After handling it and unblocking the work, settle again.
